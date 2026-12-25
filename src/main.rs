@@ -433,6 +433,9 @@ impl App {
             }
             Cmd::Plan(PlanCmd::Apply { id, approve, jobs }) => {
                 let p = Plan::load(id)?;
+                if self.cli.preview {
+                    return self.out.plan(&p);
+                }
                 // Approval is for the whole plan: one that started was approved then.
                 if p.state()? == "ready" || policy.approval == Approval::Human {
                     plan::approve(&p, policy, approve.as_deref(), false, || self.ask(&p))?;

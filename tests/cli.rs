@@ -496,6 +496,17 @@ fn lost_answer_on_update_with_lines_and_normalizations_recovers() {
 }
 
 #[test]
+fn a_dry_run_of_plan_apply_sends_nothing() {
+    let s = Server::start("dry-apply", Books { outstanding: 100.0, credit: 25.0, ..Default::default() });
+    let (_, p) = s.run(&["credits", "apply", "--all"], "");
+    let (id, code) = (p["id"].as_str().unwrap(), p["code"].as_str().unwrap());
+    let (exit, r) = s.run(&["--dry-run", "plan", "apply", id, "--approve", code], "");
+    assert_eq!((exit, s.books().writes.len()), (0, 0), "{r}");
+    assert_eq!(r["steps"], p["steps"], "it shows the plan");
+    assert_eq!(s.run(&["plan", "apply", id, "--approve", code], "").0, 0, "and the plan is still there to apply");
+}
+
+#[test]
 fn a_tax_change_that_never_arrived_is_sent_again() {
     let line = json!({"name": "Work", "description": null, "quantity": "1", "unitCostAmount": "100.00", "taxName1": "Sales Tax", "taxRate1": "5", "taxRate2": "0"});
     for (n, sent) in

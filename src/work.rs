@@ -606,7 +606,15 @@ pub fn invoices(api: &Api, client: Option<&str>, p: Period, format: &str, expens
             .sum();
         let total = decimal(&pre["total"]).unwrap_or_default() + extra;
         if time.is_empty() && costs.is_empty() || total.is_zero() {
-            left.push(format!("{name}: nothing billable in this period"));
+            // Nothing on it could show, after a lost answer, that the invoice was made.
+            left.push(if total.is_zero() {
+                format!("{name}: nothing billable in this period")
+            } else {
+                format!(
+                    "{name}: {} of flat fees without time or expenses. Invoice it in BosBooks.",
+                    money(total, Some(&text(&pre["currencyCode"])))
+                )
+            });
             continue;
         }
         let other = answer["expensesOtherCurrency"].as_u64().unwrap_or(0);
