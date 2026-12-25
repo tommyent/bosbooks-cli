@@ -1,7 +1,7 @@
 //! Turning what was asked into steps: single changes, batches, and the month's work.
 
 use crate::api::{Api, encode};
-use crate::books::{Period, all_rows, id_of, label, resolve};
+use crate::books::{Period, id_of, label, lean_rows, resolve};
 use crate::catalog::{Endpoint, catalog, check_field, resource};
 use crate::fail::{Fail, Res};
 use crate::out::money;
@@ -678,14 +678,14 @@ pub fn credits(api: &Api, client: Option<&str>) -> Res<Planned> {
     if let Some(id) = &only {
         q.push(("clientSourceId", id.as_str()));
     }
-    let mut notes: Vec<Value> = all_rows(api, "/api/resources/creditNotes", &q)?;
+    let mut notes: Vec<Value> = lean_rows(api, "/api/resources/creditNotes", &q)?;
     notes.retain(|c| decimal(&c["remainingAmount"]).is_some_and(|d| d > Decimal::ZERO) && c["visibilityState"] != json!(1));
     notes.sort_by_key(|c| (text(&c["date"]), c["id"].as_i64()));
     let mut q = OWED.to_vec();
     if let Some(id) = &only {
         q.push(("client", id.as_str()));
     }
-    let mut owed = if notes.is_empty() { vec![] } else { all_rows(api, "/api/invoices/list", &q)? };
+    let mut owed = if notes.is_empty() { vec![] } else { lean_rows(api, "/api/invoices/list", &q)? };
     owed.sort_by_key(|i| (text(&i["createDate"]), i["id"].as_i64()));
     Ok(spread(&notes, &owed))
 }
@@ -777,8 +777,8 @@ fn score(line_date: &str, line_text: &str, date: &str, label: &str) -> u32 {
 /// Matches bank lines to records when one fits clearly better than the others.
 pub fn reconcile(api: &Api, p: Period, confidence: u32) -> Res<Planned> {
     let mut lines = vec![];
-    for c in all_rows(api, "/api/resources/bankConnections", &[])? {
-        let rows = all_rows(api, "/api/banking/transactions/list", &[("connection", &id_of(&c))])?;
+    for c in lean_rows(api, "/api/resources/bankConnections", &[])? {
+        let rows = lean_rows(api, "/api/banking/transactions/list", &[("connection", &id_of(&c))])?;
         lines.extend(rows.into_iter().filter(|t| t["status"] == "unmatched" && t["date"].as_str().is_some_and(|d| p.has(d))));
     }
     let paths: Vec<String> = lines.iter().map(|t| format!("/api/banking/transactions/{}/match", encode(&id_of(t)))).collect();
@@ -982,12 +982,12 @@ pub fn audit(api: &Api, today: Date) -> Res<Vec<Value>> {
     let unbilled = format!("/api/dashboard/unbilled-time?year={year}");
     let single = api.get_many(&["/api/expenses/duplicates", "/api/reports/trial-balance", &unbilled])?;
     let lists = std::thread::scope(|s| {
-        let a = s.spawn(|| all_rows(api, "/api/invoices/list", OWED));
-        let b = s.spawn(|| all_rows(api, "/api/resources/creditNotes", &[]));
+        let a = s.spawn(|| lean_rows(api, "/api/invoices/list", OWED));
+        let b = s.spawn(|| lean_rows(api, "/api/resources/creditNotes", &[]));
         let c = s.spawn(|| -> Res<Vec<Value>> {
             let mut out = vec![];
-            for c in all_rows(api, "/api/resources/bankConnections", &[])? {
-                out.extend(all_rows(api, "/api/banking/transactions/list", &[("connection", &id_of(&c))])?);
+            for c in lean_rows(api, "/api/resources/bankConnections", &[])? {
+                out.extend(lean_rows(api, "/api/banking/transactions/list", &[("connection", &id_of(&c))])?);
             }
             Ok(out)
         });

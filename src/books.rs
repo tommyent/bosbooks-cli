@@ -12,6 +12,20 @@ use std::collections::HashSet;
 /// Every row of a list that comes in pages, whichever of the API's two shapes it has. A list that
 /// changed between two pages is refused: a row missing or twice would make a wrong plan.
 pub fn all_rows(api: &Api, path: &str, query: &[(&str, &str)]) -> Res<Vec<Value>> {
+    read_rows(api, path, query, |_| {})
+}
+
+/// The same without what is nested in a row (an invoice's lines and its raw copy, most of its
+/// size), which would be over 100 MB for a few thousand invoices.
+pub fn lean_rows(api: &Api, path: &str, query: &[(&str, &str)]) -> Res<Vec<Value>> {
+    read_rows(api, path, query, |r| {
+        if let Value::Object(o) = r {
+            *o = std::mem::take(o).into_iter().filter(|(_, v)| !v.is_object() && !v.is_array() && !v.is_null()).collect();
+        }
+    })
+}
+
+fn read_rows(api: &Api, path: &str, query: &[(&str, &str)], trim: fn(&mut Value)) -> Res<Vec<Value>> {
     const PAGE: usize = 200;
     let changed = || {
         Fail::new(Exit::Conflict, "list_changed", format!("{path} changed while it was read; nothing was sent"))
@@ -25,7 +39,7 @@ pub fn all_rows(api: &Api, path: &str, query: &[(&str, &str)]) -> Res<Vec<Value>
         q.extend([("limit", limit.as_str()), ("offset", offset.as_str())]);
         let mut v = api.get_q(path, &q)?;
         let slot = if v["data"].is_array() { "/data" } else { "/data/rows" };
-        let Some(Value::Array(rows)) = v.pointer_mut(slot).map(Value::take) else {
+        let Some(Value::Array(mut rows)) = v.pointer_mut(slot).map(Value::take) else {
             return Err(Fail::new(Exit::Server, "shape", format!("{path} didn't answer with a list")));
         };
         if let Some(t) = v["data"]["total"].as_u64() {
@@ -35,6 +49,7 @@ pub fn all_rows(api: &Api, path: &str, query: &[(&str, &str)]) -> Res<Vec<Value>
             total = Some(t);
         }
         let n = rows.len();
+        rows.iter_mut().for_each(trim);
         out.extend(rows);
         if n < PAGE {
             let mut seen = HashSet::new();
