@@ -976,6 +976,13 @@ pub fn status(api: &Api, today: Date) -> Res<Vec<Value>> {
     Ok(rows)
 }
 
+/// The unpaid invoices whose due date has passed, with that date.
+/// As in BosBooks, one without a due date is due the day it was made.
+fn overdue(owed: &[Value], today: Date) -> Vec<(Date, &Value)> {
+    let day = |v: &Value| v.as_str().and_then(|s| s.get(..10)).and_then(|s| s.parse::<Date>().ok());
+    owed.iter().filter_map(|i| Some((day(&i["dueDate"]).or_else(|| day(&i["createDate"]))?, i))).filter(|(due, _)| *due < today).collect()
+}
+
 /// What needs attention. It only reads, with GET alone, so a read-only token can run it.
 pub fn audit(api: &Api, today: Date) -> Res<Vec<Value>> {
     let year = today.year().to_string();
@@ -1024,13 +1031,13 @@ pub fn audit(api: &Api, today: Date) -> Res<Vec<Value>> {
     {
         add("books out of balance", vec![json!({ "debits": d, "credits": c })], BTreeMap::new(), "bosbooks report trial-balance");
     }
-    let day = |v: &Value| v.as_str().and_then(|s| s.get(..10)).and_then(|s| s.parse::<Date>().ok());
-    let late: Vec<&Value> = owed.iter().filter(|i| day(&i["dueDate"]).is_some_and(|d| d < today)).collect();
-    let items = late.iter().map(|i| json!({
-        "invoice": i["invoiceNumber"], "client": i["clientName"], "due": i["dueDate"], "outstanding": i["outstanding"], "currency": i["currencyCode"],
+    let late = overdue(&owed, today);
+    let items = late.iter().map(|(due, i)| json!({
+        "invoice": i["invoiceNumber"], "client": i["clientName"], "due": due.to_string(), "outstanding": i["outstanding"], "currency": i["currencyCode"],
         "note": (i["visibilityState"] == json!(2)).then_some("archived"),
-        "daysLate": day(&i["dueDate"]).and_then(|d| today.since(d).ok()).map(|s| s.get_days()),
+        "daysLate": today.since(*due).ok().map(|s| s.get_days()),
     })).collect();
+    let late: Vec<&Value> = late.into_iter().map(|(_, i)| i).collect();
     add("overdue invoices", items, sums(&late, "outstanding"), "bosbooks do send_reminder invoices <number>");
 
     let open: Vec<&Value> = notes
@@ -1050,7 +1057,9 @@ pub fn audit(api: &Api, today: Date) -> Res<Vec<Value>> {
     let items = loose.iter().map(|t| json!({ "date": t["date"], "what": t["merchant"], "amount": decimal(&t["amount"]).map(|d| -d), "currency": t["currencyCode"] })).collect();
     add("bank lines without a record", items, sums(&loose, "amount"), "bosbooks reconcile --month <period>");
 
-    let dup = single["/api/expenses/duplicates"]["data"].as_array().cloned().unwrap_or_default();
+    let mut dup = single["/api/expenses/duplicates"]["data"].as_array().cloned().unwrap_or_default();
+    // BosBooks's own codes for a pair: nothing a reader can use.
+    dup.iter_mut().filter_map(Value::as_object_mut).for_each(|o| o.retain(|k, _| k != "key" && k != "signature"));
     add("expenses entered twice", dup, BTreeMap::new(), "bosbooks call expenses.duplicates");
 
     let time = &single[&unbilled]["unbilledTime"];
@@ -1068,6 +1077,22 @@ pub fn audit(api: &Api, today: Date) -> Res<Vec<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_invoice_without_a_due_date_is_due_the_day_it_was_made() {
+        let inv = |n: u8, made: &str, due: Value| json!({"id": n, "createDate": made, "dueDate": due});
+        let owed = [
+            inv(1, "2026-01-01", json!("2026-02-10")),
+            inv(2, "2026-01-01", Value::Null),
+            inv(3, "2026-02-01", Value::Null),
+            inv(4, "2026-01-01", json!("2026-02-01")),
+            inv(5, "2026-01-01", json!("2026-01-31")),
+            inv(6, "2026-01-01", json!("")),
+        ];
+        let late: Vec<(String, i64)> =
+            overdue(&owed, "2026-02-01".parse().unwrap()).iter().map(|(d, i)| (d.to_string(), i["id"].as_i64().unwrap())).collect();
+        assert_eq!(late, [("2026-01-01".into(), 2), ("2026-01-31".into(), 5), ("2026-01-01".into(), 6)]);
+    }
 
     fn d(s: &str) -> Decimal {
         s.parse().unwrap()

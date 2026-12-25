@@ -36,7 +36,7 @@ jobs:
       - name: Pack
         run: |
           mkdir dist
-          cp README.md target/"$TARGET"/release/bosbooks* dist/ 2>/dev/null || true
+          cp README.md LICENSE target/"$TARGET"/release/bosbooks* dist/ 2>/dev/null || true
           rm -f dist/*.d dist/*.pdb
           tar -czf "bosbooks-$TARGET.tar.gz" -C dist .
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2

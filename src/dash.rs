@@ -310,14 +310,8 @@ impl Dash {
         }
         let items: Vec<Value> = self.finding().and_then(|c| c["items"].as_array()).cloned().unwrap_or_default();
         let show = |v: &Value| !v.is_array() && !v.is_object();
-        let names: Vec<&String> = items
-            .first()
-            .and_then(Value::as_object)
-            .into_iter()
-            .flatten()
-            .filter(|(k, v)| show(v) && !["key", "signature"].contains(&k.as_str()))
-            .map(|(k, _)| k)
-            .collect();
+        let names: Vec<&String> =
+            items.first().and_then(Value::as_object).into_iter().flatten().filter(|(_, v)| show(v)).map(|(k, _)| k).collect();
         let cell = |r: &Value, k: &str| if r[k].is_null() { String::new() } else { out::clean(&text(&r[k])) };
         let widths: Vec<Constraint> = names
             .iter()
