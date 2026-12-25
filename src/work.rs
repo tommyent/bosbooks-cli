@@ -280,8 +280,8 @@ impl<'a> Names<'a> {
         let mut body = Value::Object(self.fields(None, values)?);
         let (id, name, record) = if said == "all" { ("all".to_string(), "all".to_string(), None) } else { self.target(r, said)? };
         let rec = record.unwrap_or(Value::Null);
-        let moves = (MONEY_ACTIONS.contains(&action.as_str()) || (action == "restore" && MONEY.contains(&r)))
-            && body["preview"] != json!(true);
+        let moves =
+            (MONEY_ACTIONS.contains(&action.as_str()) || (action == "restore" && MONEY.contains(&r))) && body["preview"] != json!(true);
         let probe = if action == "apply_credit" {
             if body.get("requestId").is_none() {
                 body["requestId"] = json!(format!("cli-{}", random_id()));
@@ -798,8 +798,7 @@ fn pair(offers: &[(String, Value)], confidence: u32) -> Planned {
         );
     }
     let key = |c: &Value| (text(&c["type"]), text(&c["sourceId"]));
-    let by_id: HashMap<String, usize> =
-        offers.iter().enumerate().map(|(i, (_, v))| (text(&v["transaction"]["sourceId"]), i)).collect();
+    let by_id: HashMap<String, usize> = offers.iter().enumerate().map(|(i, (_, v))| (text(&v["transaction"]["sourceId"]), i)).collect();
     let mut picks: BTreeMap<usize, (u32, &Value)> = BTreeMap::new();
     let mut top: HashMap<usize, &Value> = HashMap::new();
     let mut contested: HashSet<usize> = HashSet::new();
@@ -1071,14 +1070,26 @@ mod tests {
                 json!({"transaction": {"sourceId": id, "date": "2026-09-17", "merchant": said, "description": said, "amount": amount, "currencyCode": "USD", "match": null}, "candidates": cands}),
             )
         };
-        let t1 = tx("t1", "SAVINGS", "500.00", vec![json!({"type": "transfer", "sourceId": "t2", "date": "2026-09-17", "label": "Transfer to Savings"})]);
-        let t2 = tx("t2", "CHECKING", "-500.00", vec![json!({"type": "transfer", "sourceId": "t1", "date": "2026-09-17", "label": "Transfer from Checking"})]);
+        let t1 = tx(
+            "t1",
+            "SAVINGS",
+            "500.00",
+            vec![json!({"type": "transfer", "sourceId": "t2", "date": "2026-09-17", "label": "Transfer to Savings"})],
+        );
+        let t2 = tx(
+            "t2",
+            "CHECKING",
+            "-500.00",
+            vec![json!({"type": "transfer", "sourceId": "t1", "date": "2026-09-17", "label": "Transfer from Checking"})],
+        );
         let (steps, left) = pair(&[t1.clone(), t2], 90);
         assert_eq!((steps.len(), left.len()), (1, 0), "both sides are matched by one request");
         assert_eq!(steps[0].path, "/t/t1/transfer");
         assert_eq!(steps[0].body, json!({"counterpartSourceId": "t2"}));
         assert_eq!((steps[0].expect[0].at.as_str(), &steps[0].expect[0].is), ("/transaction/match/type", &json!("transfer")));
-        assert!(matches!(&steps[0].probe, Probe::Shows { check } if check.at == "/transaction/match/type" && check.is == json!("transfer")));
+        assert!(
+            matches!(&steps[0].probe, Probe::Shows { check } if check.at == "/transaction/match/type" && check.is == json!("transfer"))
+        );
 
         // If the other side has a rival match, don't silently mark it via this side.
         let t4_contested = tx(
@@ -1112,7 +1123,10 @@ mod tests {
     fn money_limits_cannot_be_bypassed() {
         assert_eq!(amount_in(&json!({"amount": 1, "lines": [{"name": "x", "qty": 10, "unitCost": 500}]})), Some(d("5000")));
         assert_eq!(amount_in(&json!({"amount": 1, "lines": [{"name": "no price"}]})), None);
-        assert_eq!(amount_in(&json!({"lines": [{"accountSourceId": "1", "debit": 5000}, {"accountSourceId": "2", "credit": 5000}]})), Some(d("5000")));
+        assert_eq!(
+            amount_in(&json!({"lines": [{"accountSourceId": "1", "debit": 5000}, {"accountSourceId": "2", "credit": 5000}]})),
+            Some(d("5000"))
+        );
         assert_eq!(amount_in(&json!({"lines": []})), None);
         assert_eq!(amount_in(&json!({"lines": [{"qty": 2, "unitCost": {"amount": "500"}}]})), Some(d("1000")));
         assert_eq!(amount_in(&json!({"totalDebit": 5000, "totalCredit": 5000})), Some(d("5000")));
@@ -1143,10 +1157,7 @@ mod tests {
                 vec![("date".into(), json!("2026-01-01")), ("distance".into(), json!(100)), ("rateId".into(), json!("irs"))],
             ),
             ("expenses.drafts.save", vec![("sourceId".into(), json!("1"))]),
-            (
-                "expenses.markAsBillPayment",
-                vec![("sourceIds".into(), json!(["1"])), ("billSourceId".into(), json!("2"))],
-            ),
+            ("expenses.markAsBillPayment", vec![("sourceIds".into(), json!(["1"])), ("billSourceId".into(), json!("2"))]),
             ("taxPayments.delete", vec![("sourceId".into(), json!("1"))]),
         ] {
             let e = crate::catalog::endpoint(ep).unwrap();

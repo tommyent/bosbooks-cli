@@ -75,9 +75,7 @@ fn answer(b: &mut Books, method: &str, path: &str, body: &Value) -> (u16, Value)
             }
         }
         ("GET", "/api/resources/creditNotes") => (200, json!({"data": [note(b)]})),
-        ("GET", "/api/resources/invoices/1") => {
-            (200, json!({"data": b.invoice_doc.clone().unwrap_or_else(|| invoice(b))}))
-        }
+        ("GET", "/api/resources/invoices/1") => (200, json!({"data": b.invoice_doc.clone().unwrap_or_else(|| invoice(b))})),
         ("PUT", "/api/resources/invoices/1") => {
             let mut cur = b.invoice_doc.clone().unwrap_or_else(|| invoice(b));
             if let Some(exp) = body.get("expectedVersion")
@@ -93,12 +91,18 @@ fn answer(b: &mut Books, method: &str, path: &str, body: &Value) -> (u16, Value)
                     if k == "currencyCode" {
                         cur[k] = json!(v.as_str().unwrap_or("").to_uppercase());
                     } else if k == "lines" {
-                        cur[k] = json!(v.as_array().into_iter().flatten().map(|l| json!({
-                            "name": l["name"],
-                            "description": if l["description"] == "" { Value::Null } else { l["description"].clone() },
-                            "quantity": l["qty"].to_string(),
-                            "unitCostAmount": format!("{:.2}", l["unitCost"].as_f64().unwrap_or(0.0)),
-                        })).collect::<Vec<_>>());
+                        cur[k] = json!(
+                            v.as_array()
+                                .into_iter()
+                                .flatten()
+                                .map(|l| json!({
+                                    "name": l["name"],
+                                    "description": if l["description"] == "" { Value::Null } else { l["description"].clone() },
+                                    "quantity": l["qty"].to_string(),
+                                    "unitCostAmount": format!("{:.2}", l["unitCost"].as_f64().unwrap_or(0.0)),
+                                }))
+                                .collect::<Vec<_>>()
+                        );
                     } else if v == "" {
                         cur[k] = Value::Null;
                     } else {
@@ -135,10 +139,9 @@ fn answer(b: &mut Books, method: &str, path: &str, body: &Value) -> (u16, Value)
             200,
             json!({"ok": true, "preview": {"total": "150.00", "currencyCode": "USD", "lines": [{"name": "Dev", "qty": 3, "unitCost": 50}]}}),
         ),
-        ("POST", "/api/expenses/duplicates/check") => (
-            200,
-            json!({"ok": true, "data": [{"sourceId": "9", "vendor": "Acme", "amount": "42.00"}]}),
-        ),
+        ("POST", "/api/expenses/duplicates/check") => {
+            (200, json!({"ok": true, "data": [{"sourceId": "9", "vendor": "Acme", "amount": "42.00"}]}))
+        }
         _ => (404, json!({"ok": false, "error": "Not found"})),
     }
 }
@@ -437,18 +440,12 @@ fn non_get_commands_keep_nested_objects_and_arrays_in_output() {
     let (code, r) = s.run(&["call", "banking.transactions.match", "transactionId=tx1", "type=owner_equity"], "");
     assert_eq!((code, &r["transaction"]["match"]["type"]), (0, &json!("owner_equity")), "{r}");
 
-    let (code, r) = s.run(
-        &["do", "generate_invoice", "timeEntries", "all", "clientSourceId=1", "preview:=true"],
-        "",
-    );
+    let (code, r) = s.run(&["do", "generate_invoice", "timeEntries", "all", "clientSourceId=1", "preview:=true"], "");
     assert_eq!((code, &r["preview"]["total"], &r["preview"]["lines"][0]["name"]), (0, &json!("150.00"), &json!("Dev")), "{r}");
 
     let (code, r) = s.run(&["call", "expenses.duplicateCheck", "vendor=Acme", "amount=42", "date=2026-01-01"], "");
     assert_eq!((code, &r[0]["sourceId"]), (0, &json!("9")), "{r}");
 
-    let (code, r) = s.run(
-        &["update", "invoices", "id:1", r#"lines:=[{"name":"Design","description":"","qty":2,"unitCost":50}]"#],
-        "",
-    );
+    let (code, r) = s.run(&["update", "invoices", "id:1", r#"lines:=[{"name":"Design","description":"","qty":2,"unitCost":50}]"#], "");
     assert_eq!((code, &r["lines"][0]["name"]), (0, &json!("Design")), "{r}");
 }

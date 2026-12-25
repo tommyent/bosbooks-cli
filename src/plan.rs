@@ -909,14 +909,7 @@ fn field_matches(key: &str, sent: &Value, record: &Map<String, Value>) -> Option
     {
         return Some(a.eq_ignore_ascii_case(b));
     }
-    if key == "status"
-        && sent == "sent"
-        && got == "overdue"
-        && record.get("displayStatus").and_then(Value::as_str) == Some("sent")
-    {
-        return Some(true);
-    }
-    Some(false)
+    Some(key == "status" && sent == "sent" && got == "overdue" && record.get("displayStatus").and_then(Value::as_str) == Some("sent"))
 }
 
 fn lines_match(a: &[Value], b: &[Value]) -> bool {
@@ -961,8 +954,7 @@ pub fn not_kept(sent: &Value, record: &Value) -> Vec<String> {
 /// at least one, and the lines (an invoice's) are the same lines in the same order.
 fn looks_like(sent: &Value, record: &Value) -> bool {
     let (Value::Object(s), Value::Object(r)) = (sent, record) else { return false };
-    let shared =
-        s.iter().any(|(k, v)| !v.is_object() && !v.is_array() && !blank(v) && field_matches(k, v, r) == Some(true));
+    let shared = s.iter().any(|(k, v)| !v.is_object() && !v.is_array() && !blank(v) && field_matches(k, v, r) == Some(true));
     let lines = match (s.get("lines").and_then(Value::as_array), r.get("lines").and_then(Value::as_array)) {
         (Some(a), Some(b)) => lines_match(a, b),
         _ => true,
