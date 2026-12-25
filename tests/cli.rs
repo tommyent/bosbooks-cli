@@ -15,6 +15,7 @@ struct Books {
     owed_invoices: Vec<Value>,
     credits_applied: Vec<Value>,
     bank_match: Value,
+    invoice_doc: Option<Value>,
     outstanding: f64,
     credit: f64,
     /// Every write that arrived.
@@ -74,7 +75,41 @@ fn answer(b: &mut Books, method: &str, path: &str, body: &Value) -> (u16, Value)
             }
         }
         ("GET", "/api/resources/creditNotes") => (200, json!({"data": [note(b)]})),
-        ("GET", "/api/resources/invoices/1") => (200, json!({"data": invoice(b)})),
+        ("GET", "/api/resources/invoices/1") => {
+            (200, json!({"data": b.invoice_doc.clone().unwrap_or_else(|| invoice(b))}))
+        }
+        ("PUT", "/api/resources/invoices/1") => {
+            let mut cur = b.invoice_doc.clone().unwrap_or_else(|| invoice(b));
+            if let Some(exp) = body.get("expectedVersion")
+                && cur.get("version").is_some_and(|v| v != exp)
+            {
+                return (409, json!({"ok": false, "error": "Record changed on the server"}));
+            }
+            if let Some(o) = body.as_object() {
+                for (k, v) in o {
+                    if k == "expectedVersion" {
+                        continue;
+                    }
+                    if k == "currencyCode" {
+                        cur[k] = json!(v.as_str().unwrap_or("").to_uppercase());
+                    } else if k == "lines" {
+                        cur[k] = json!(v.as_array().into_iter().flatten().map(|l| json!({
+                            "name": l["name"],
+                            "description": if l["description"] == "" { Value::Null } else { l["description"].clone() },
+                            "quantity": l["qty"].to_string(),
+                            "unitCostAmount": format!("{:.2}", l["unitCost"].as_f64().unwrap_or(0.0)),
+                        })).collect::<Vec<_>>());
+                    } else if v == "" {
+                        cur[k] = Value::Null;
+                    } else {
+                        cur[k] = v.clone();
+                    }
+                }
+            }
+            cur["version"] = json!(cur["version"].as_i64().unwrap_or(0) + 1);
+            b.invoice_doc = Some(cur.clone());
+            (200, json!({"ok": true, "data": cur}))
+        }
         ("GET", "/api/resources/creditNotes/9") => (200, json!({"data": note(b)})),
         ("GET", "/api/clients/list") => (200, json!({"data": {"kpis": {"currency": "USD", "outstanding": b.outstanding, "draft": 0}}})),
         ("POST", "/api/resources/invoices/1/actions/apply_credit") => {
@@ -330,4 +365,31 @@ fn dropped_bank_mark_without_source_id_is_retried() {
     assert_eq!(code, 0, "{r}");
     assert_eq!(s.books().writes.len(), 1, "dropped mark must be retried, not reported done");
     assert_eq!(s.books().bank_match["type"], "owner_equity");
+}
+
+#[test]
+fn lost_answer_on_update_with_lines_and_normalizations_recovers() {
+    let doc = json!({
+        "id": 1,
+        "sourceId": "1",
+        "invoiceNumber": "0000001",
+        "currencyCode": "EUR",
+        "notes": "old",
+        "version": 1,
+        "lines": [{"name": "Old", "description": "x", "quantity": "1", "unitCostAmount": "10.00"}],
+    });
+    let s = Server::start("update-reflects", Books { invoice_doc: Some(doc), lose: 1, ..Default::default() });
+    let (code, r) = s.run(
+        &[
+            "update",
+            "invoices",
+            "id:1",
+            "notes=",
+            "currencyCode=usd",
+            r#"lines:=[{"name":"Design","description":"","qty":2,"unitCost":50}]"#,
+        ],
+        "",
+    );
+    assert_eq!(code, 0, "lost-answer update must recover instead of 409ing: {r}");
+    assert_eq!(s.books().writes.len(), 1, "must not resend a saved edit");
 }

@@ -694,11 +694,17 @@ impl Runner<'_> {
             }
             Probe::Reflects { path } => {
                 let v = self.api.get(&self.fill_path(path, &d)?).map_err(cant)?;
-                let data = keep(&v);
-                let Value::Object(body) = self.fill(&s.body, &d) else { return Ok(None) };
-                let all = body.iter().filter(|(k, _)| *k != "expectedVersion").all(|(k, x)| data.get(k).is_some_and(|y| same(x, y)));
+                let raw = v.get("data").filter(|x| x.is_object()).unwrap_or(&v);
+                let (Value::Object(body), Value::Object(rec)) = (self.fill(&s.body, &d), raw) else { return Ok(None) };
+                let all = body.iter().filter(|(k, _)| *k != "expectedVersion").all(|(k, x)| {
+                    if k == "lines" {
+                        x.as_array().zip(rec.get("lines").and_then(Value::as_array)).is_some_and(|(a, b)| lines_match(a, b))
+                    } else {
+                        field_matches(k, x, rec).unwrap_or(false)
+                    }
+                });
                 // Not (all) there: setting them now is safe, whichever happened.
-                Ok(all.then(|| (made(&v), data)))
+                Ok(all.then(|| (made(&v), keep(&v))))
             }
             Probe::Gone { path } => match self.api.get(&self.fill_path(path, &d)?) {
                 Err(f) if f.status == Some(404) => Ok(Some((None, Value::Null))),
@@ -885,6 +891,55 @@ fn scalars(v: &Value) -> Value {
     Value::Object(o.iter().filter(|(_, x)| !x.is_object() && !x.is_array()).map(|(k, x)| (k.clone(), x.clone())).collect::<Map<_, _>>())
 }
 
+fn blank(v: &Value) -> bool {
+    v.is_null() || v == ""
+}
+
+fn field_matches(key: &str, sent: &Value, record: &Map<String, Value>) -> Option<bool> {
+    let got = record.get(key)?;
+    if same(sent, got) || (blank(sent) && blank(got)) {
+        return Some(true);
+    }
+    if matches!(key, "currencyCode" | "currency_code" | "unitCostCurrencyCode")
+        && let (Some(a), Some(b)) = (sent.as_str(), got.as_str())
+    {
+        return Some(a.eq_ignore_ascii_case(b));
+    }
+    if key == "status"
+        && sent == "sent"
+        && got == "overdue"
+        && record.get("displayStatus").and_then(Value::as_str) == Some("sent")
+    {
+        return Some(true);
+    }
+    Some(false)
+}
+
+fn lines_match(a: &[Value], b: &[Value]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            [
+                ("name", "name"),
+                ("description", "description"),
+                ("qty", "quantity"),
+                ("unitCost", "unitCostAmount"),
+                ("debit", "debitAmount"),
+                ("credit", "creditAmount"),
+            ]
+            .iter()
+            .all(|(k, stored)| match (x.get(k), y.get(stored).or(y.get(k))) {
+                (Some(v), Some(w)) => {
+                    if blank(v) && blank(w) {
+                        true
+                    } else {
+                        decimal(v).zip(decimal(w)).map_or(same(v, w), |(v, w)| v == w)
+                    }
+                }
+                _ => true,
+            })
+        })
+}
+
 /// The values that were sent and that the record holds differently. A name the record doesn't have
 /// can't be compared and isn't reported.
 pub fn not_kept(sent: &Value, record: &Value) -> Vec<String> {
@@ -892,9 +947,8 @@ pub fn not_kept(sent: &Value, record: &Value) -> Vec<String> {
     s.iter()
         .filter(|(_, v)| !v.is_object() && !v.is_array())
         .filter_map(|(k, v)| {
-            let got = r.get(k)?;
-            let blank = |x: &Value| x.is_null() || x == "";
-            (!same(v, got) && !(blank(v) && blank(got))).then(|| format!("sent {k} {}, the books have {}", text(v), text(got)))
+            let ok = field_matches(k, v, r)?;
+            (!ok).then(|| format!("sent {k} {}, the books have {}", text(v), text(&r[k])))
         })
         .collect()
 }
@@ -903,19 +957,10 @@ pub fn not_kept(sent: &Value, record: &Value) -> Vec<String> {
 /// at least one, and the lines (an invoice's) are the same lines in the same order.
 fn looks_like(sent: &Value, record: &Value) -> bool {
     let (Value::Object(s), Value::Object(r)) = (sent, record) else { return false };
-    let shared = s.iter().any(|(k, v)| !v.is_object() && !v.is_array() && !v.is_null() && r.get(k).is_some_and(|x| same(v, x)));
+    let shared =
+        s.iter().any(|(k, v)| !v.is_object() && !v.is_array() && !blank(v) && field_matches(k, v, r) == Some(true));
     let lines = match (s.get("lines").and_then(Value::as_array), r.get("lines").and_then(Value::as_array)) {
-        (Some(a), Some(b)) => {
-            a.len() == b.len()
-                && a.iter().zip(b).all(|(x, y)| {
-                    [("name", "name"), ("description", "description"), ("qty", "quantity"), ("unitCost", "unitCostAmount")].iter().all(
-                        |(k, stored)| match (x.get(k), y.get(stored).or(y.get(k))) {
-                            (Some(v), Some(w)) => decimal(v).zip(decimal(w)).map_or(same(v, w), |(v, w)| v == w),
-                            _ => true,
-                        },
-                    )
-                })
-        }
+        (Some(a), Some(b)) => lines_match(a, b),
         _ => true,
     };
     shared && lines && not_kept(sent, record).is_empty()
@@ -1002,6 +1047,27 @@ mod tests {
         assert!(!looks_like(&sent, &row("51.00", "3")), "another invoice made at the same time");
         assert!(!looks_like(&sent, &row("50.00", "4")));
         assert!(!looks_like(&json!({"x": 1}), &json!({"y": 1})), "nothing to compare is no match");
+    }
+
+    #[test]
+    fn bosbooks_normalizations_still_match() {
+        let sent = json!({
+            "clientSourceId": "3",
+            "currencyCode": "usd",
+            "status": "sent",
+            "notes": "",
+            "lines": [{"name": "Design", "description": "", "qty": 2, "unitCost": 50}],
+        });
+        let stored = json!({
+            "clientSourceId": "3",
+            "currencyCode": "USD",
+            "status": "overdue",
+            "displayStatus": "sent",
+            "notes": null,
+            "lines": [{"name": "Design", "description": null, "quantity": "2", "unitCostAmount": "50.00"}],
+        });
+        assert!(not_kept(&sent, &stored).is_empty(), "{:?}", not_kept(&sent, &stored));
+        assert!(looks_like(&sent, &stored));
     }
 
     fn plan(body: Value) -> Plan {
