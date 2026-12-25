@@ -1,0 +1,274 @@
+//! The built CLI against a small stand-in for BosBooks that can lose answers. The rules it follows
+//! were read off the real server; tools/live-test.py checks the same things on a real install.
+
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+
+#[derive(Default)]
+struct Books {
+    clients: Vec<Value>,
+    payments: Vec<Value>,
+    credits_applied: Vec<Value>,
+    outstanding: f64,
+    credit: f64,
+    /// Every write that arrived.
+    writes: Vec<String>,
+    /// How many more answers to writes get lost, after the write is done.
+    lose: usize,
+    /// How many more writes get lost on the way.
+    drop: usize,
+}
+
+struct Server {
+    url: String,
+    books: Arc<Mutex<Books>>,
+    home: PathBuf,
+}
+
+fn now() -> String {
+    let p = Command::new("date").args(["-u", "+%a, %d %b %Y %H:%M:%S GMT|%Y-%m-%d %H:%M:%S"]).output().unwrap();
+    String::from_utf8(p.stdout).unwrap().trim().to_string()
+}
+
+fn answer(b: &mut Books, method: &str, path: &str, body: &Value) -> (u16, Value) {
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    let stamp = now().split('|').nth(1).unwrap().to_string();
+    let invoice = |b: &Books| json!({"id": 1, "sourceId": "1", "invoiceNumber": "0000001", "clientSourceId": "1", "clientName": "Acme Inc.", "currencyCode": "USD", "createDate": "2026-01-01", "outstanding": format!("{:.2}", b.outstanding)});
+    let note = |b: &Books| json!({"id": 1, "sourceId": "9", "creditNumber": "0000009", "clientSourceId": "1", "currencyCode": "USD", "date": "2026-01-01", "remainingAmount": format!("{:.2}", b.credit)});
+    let first = query.contains("offset=0") || !query.contains("offset=");
+    match (method, path) {
+        ("GET", "/api/health") => (200, json!({"ok": true})),
+        ("GET", "/api/clients/pick") => (200, json!({"data": b.clients})),
+        ("GET", "/api/resources/clients") => (200, json!({"data": if first { b.clients.clone() } else { vec![] }})),
+        ("GET", "/api/resources/payments") => (200, json!({"data": if first { b.payments.clone() } else { vec![] }})),
+        ("POST", "/api/resources/clients" | "/api/resources/payments") => {
+            let list = if path.ends_with("clients") { &mut b.clients } else { &mut b.payments };
+            let mut r = body.clone();
+            let id = list.len() as i64 + 1;
+            r["id"] = json!(id);
+            r["sourceId"] = json!(id.to_string());
+            r["updatedAt"] = json!(stamp);
+            r.as_object_mut().unwrap().remove("clientRequestId");
+            list.push(r.clone());
+            (201, json!({"ok": true, "data": r}))
+        }
+        ("GET", "/api/invoices/list") => (200, json!({"data": {"rows": [invoice(b)], "total": 1}})),
+        ("GET", "/api/resources/creditNotes") => (200, json!({"data": [note(b)]})),
+        ("GET", "/api/resources/invoices/1") => (200, json!({"data": invoice(b)})),
+        ("GET", "/api/resources/creditNotes/9") => (200, json!({"data": note(b)})),
+        ("GET", "/api/clients/list") => (200, json!({"data": {"kpis": {"currency": "USD", "outstanding": b.outstanding, "draft": 0}}})),
+        ("POST", "/api/resources/invoices/1/actions/apply_credit") => {
+            if !b.credits_applied.iter().any(|c| c["requestId"] == body["requestId"]) {
+                let amount: f64 = body["amount"].as_str().unwrap().parse().unwrap();
+                b.outstanding -= amount;
+                b.credit -= amount;
+                b.credits_applied.push(body.clone());
+            }
+            (200, json!({"ok": true, "data": invoice(b)}))
+        }
+        ("POST", p) if p.ends_with("/send_by_email") => (200, json!({"ok": true})),
+        _ => (404, json!({"ok": false, "error": "Not found"})),
+    }
+}
+
+fn serve(mut s: TcpStream, books: &Mutex<Books>) {
+    let mut r = BufReader::new(s.try_clone().unwrap());
+    loop {
+        let mut line = String::new();
+        if r.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        let mut length = 0;
+        loop {
+            let mut h = String::new();
+            r.read_line(&mut h).unwrap();
+            if h.trim().is_empty() {
+                break;
+            }
+            if let Some(n) = h.to_lowercase().strip_prefix("content-length:") {
+                length = n.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        r.read_exact(&mut body).unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let mut parts = line.split(' ');
+        let (method, path) = (parts.next().unwrap(), parts.next().unwrap());
+        let (status, v) = {
+            let mut b = books.lock().unwrap();
+            if method != "GET" {
+                if b.drop > 0 {
+                    b.drop -= 1;
+                    return;
+                }
+                b.writes.push(format!("{method} {path}"));
+            }
+            let a = answer(&mut b, method, path, &body);
+            if method != "GET" && b.lose > 0 {
+                b.lose -= 1;
+                return;
+            }
+            a
+        };
+        let v = v.to_string();
+        let date = now();
+        let date = date.split('|').next().unwrap();
+        if write!(s, "HTTP/1.1 {status} X\r\nDate: {date}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{v}", v.len())
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+impl Server {
+    fn start(name: &str, books: Books) -> Server {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let books = Arc::new(Mutex::new(books));
+        let shared = books.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let b = shared.clone();
+                std::thread::spawn(move || serve(s, &b));
+            }
+        });
+        // Cargo empties nothing here between runs, so each run gets its own folder.
+        let home = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
+        Server { url, books, home }
+    }
+
+    fn run(&self, args: &[&str], stdin: &str) -> (i32, Value) {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_bosbooks"))
+            .args(args)
+            .env("BOSBOOKS_URL", &self.url)
+            .env("BOSBOOKS_TOKEN", "test")
+            .env("BOSBOOKS_HOME", &self.home)
+            .env_remove("BOSBOOKS_PROFILE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+        let o = c.wait_with_output().unwrap();
+        let text = if o.stdout.is_empty() { o.stderr } else { o.stdout };
+        let text = String::from_utf8(text).unwrap();
+        (o.status.code().unwrap(), serde_json::from_str(text.lines().last().unwrap_or("null")).unwrap_or(json!(text)))
+    }
+
+    fn books(&self) -> std::sync::MutexGuard<'_, Books> {
+        self.books.lock().unwrap()
+    }
+}
+
+#[test]
+fn a_lost_answer_never_makes_two() {
+    let s = Server::start("lost", Books { lose: 1, ..Default::default() });
+    let (code, r) = s.run(&["create", "clients", "organization=Acme Inc."], "");
+    assert_eq!((code, &r["sourceId"]), (0, &json!("1")), "{r}");
+    assert_eq!(s.books().clients.len(), 1);
+    // The same again, on purpose, is a second client even when its answer is lost as well.
+    s.books().lose = 1;
+    let (code, r) = s.run(&["create", "clients", "organization=Acme Inc."], "");
+    assert_eq!((code, &r["sourceId"]), (0, &json!("2")), "{r}");
+    assert_eq!(s.books().clients.len(), 2);
+}
+
+#[test]
+fn a_request_lost_on_the_way_is_sent_again() {
+    let s = Server::start("dropped", Books { drop: 1, ..Default::default() });
+    let (code, r) = s.run(&["create", "clients", "organization=Acme Inc."], "");
+    assert_eq!(code, 0, "{r}");
+    assert_eq!(s.books().clients.len(), 1);
+}
+
+#[test]
+fn a_dead_connection_ends_and_the_same_command_finishes_it() {
+    let s = Server::start("dead", Books { drop: 3, ..Default::default() });
+    let (code, r) = s.run(&["create", "clients", "organization=Acme Inc."], "");
+    assert_eq!((code, &r["error"]["maybeApplied"]), (8, &json!(true)), "{r}");
+    let (code, _) = s.run(&["create", "clients", "organization=Acme Inc."], "");
+    assert_eq!(code, 0);
+    assert_eq!(s.books().clients.len(), 1);
+}
+
+#[test]
+fn an_email_is_never_sent_twice_on_a_guess() {
+    let s = Server::start("email", Books { lose: 1, ..Default::default() });
+    let mail = ["do", "send_by_email", "invoices", "id:1"];
+    let (code, r) = s.run(&mail, "");
+    assert_eq!((code, &r["error"]["code"]), (8, &json!("unknown_outcome")), "{r}");
+    let (code, _) = s.run(&mail, "");
+    assert_eq!((code, s.books().writes.len()), (8, 1), "asking again doesn't send it either");
+    let (_, plans) = s.run(&["plan", "list"], "");
+    let id = plans[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(s.run(&["plan", "settle", &id, "1", "not-done"], "").0, 0);
+    assert_eq!(s.run(&["plan", "apply", &id], "").0, 0);
+    assert_eq!(s.books().writes.len(), 2, "sent again once a person said it hadn't gone out");
+}
+
+fn owing() -> Books {
+    Books {
+        outstanding: 100.0,
+        credit: 30.25,
+        clients: vec![json!({"id": 1, "sourceId": "1", "organization": "Acme Inc."})],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn credit_plan_review_apply_verify() {
+    let s = Server::start("credit", owing());
+    let (code, p) = s.run(&["credits", "apply", "acme"], "");
+    assert_eq!((code, &p["steps"][0]["amount"], &p["changes"]["outstanding USD"]), (0, &json!("30.25"), &json!("-30.25")), "{p}");
+    let (id, ok) = (p["id"].as_str().unwrap(), p["code"].as_str().unwrap());
+    assert_eq!(s.run(&["plan", "apply", id], "").1["error"]["code"], "needs_approval");
+    assert_eq!(s.run(&["plan", "apply", id, "--approve", "12345678"], "").1["error"]["code"], "wrong_code");
+    assert_eq!(s.run(&["--read-only", "plan", "apply", id, "--approve", ok], "").1["error"]["code"], "read_only");
+    assert!(s.books().writes.is_empty(), "nothing was sent so far");
+    s.books().lose = 1;
+    let (code, r) = s.run(&["plan", "apply", id, "--approve", ok], "");
+    assert_eq!((code, &r["verified"]), (0, &json!(true)), "{r}");
+    assert_eq!(s.books().outstanding, 69.75);
+    assert_eq!(s.run(&["plan", "apply", id, "--approve", ok], "").1["error"]["code"], "already_done");
+}
+
+#[test]
+fn a_plan_the_books_have_outrun_sends_nothing() {
+    let s = Server::start("stale", owing());
+    let (_, p) = s.run(&["credits", "apply", "--all"], "");
+    s.books().outstanding = 80.0;
+    let (code, r) = s.run(&["plan", "apply", p["id"].as_str().unwrap(), "--approve", p["code"].as_str().unwrap()], "");
+    assert_eq!((code, &r["error"]["code"]), (6, &json!("stale")), "{r}");
+    assert!(s.books().writes.is_empty());
+}
+
+#[test]
+fn an_edited_plan_needs_a_new_review() {
+    let s = Server::start("edited", owing());
+    let (_, p) = s.run(&["credits", "apply", "--all"], "");
+    let file = s.home.join("plans").join(format!("{}.json", p["id"].as_str().unwrap()));
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replace("\"30.25\"", "\"99.00\"")).unwrap();
+    let (code, r) = s.run(&["plan", "apply", p["id"].as_str().unwrap(), "--approve", p["code"].as_str().unwrap()], "");
+    assert_eq!((code, &r["error"]["code"]), (5, &json!("wrong_code")), "{r}");
+}
+
+#[test]
+fn a_batch_keeps_its_order_and_names() {
+    let s = Server::start("batch", Books { lose: 3, ..Default::default() });
+    let lines = r#"{"create":"clients","as":"c","with":{"organization":"Acme Inc."}}
+{"create":"payments","with":{"client":"@c","amount":5,"date":"2026-01-02"}}
+{"create":"payments","with":{"client":"@c","amount":5,"date":"2026-01-02"}}"#;
+    let (_, p) = s.run(&["batch", "-"], lines);
+    let (code, r) = s.run(&["plan", "apply", p["id"].as_str().unwrap(), "--approve", p["code"].as_str().unwrap()], "");
+    assert_eq!((code, &r["done"]), (0, &json!(3)), "{r}");
+    let b = s.books();
+    assert_eq!((b.clients.len(), b.payments.len()), (1, 2), "two equal payments stay two");
+    assert!(b.payments.iter().all(|p| p["clientSourceId"] == "1"));
+}

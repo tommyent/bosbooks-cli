@@ -1,0 +1,30 @@
+[package]
+name = "bosbooks"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+clap_complete = "4.6.12"
+jiff = "1.1.1"
+keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native"] }
+rpassword = "8.0.0"
+rust_decimal = "1.43.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+sha2 = "0.11.3"
+ureq = { version = "3.6.0", features = ["multipart"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# For trying a change: optimized enough, and quick to build again.
+[profile.quick]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+incremental = true
