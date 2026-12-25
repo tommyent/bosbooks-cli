@@ -1,6 +1,16 @@
 # bosbooks
 
-[BosBooks](https://github.com/wesbos/freshbos) from the terminal, for people and for agents. One small program, no Node.
+[BosBooks](https://github.com/wesbos/freshbos) from the terminal, for people and for agents. One small program, no Node. This is an independent project, not part of BosBooks.
+
+## Install
+
+With [Rust](https://rustup.rs) installed:
+
+```sh
+cargo install --locked --git https://github.com/tommyent/bosbooks-cli
+```
+
+Then sign in with a personal access token, which you make in BosBooks under Settings:
 
 ```sh
 bosbooks login https://books.example.com
@@ -107,3 +117,7 @@ BOSBOOKS_URL=http://127.0.0.1:5173 BOSBOOKS_TOKEN=… tools/live-test.py target/
 ```
 
 `catalog.json` holds every endpoint, its fields and choices, read from the server's own code. `gen-catalog.sh <checkout> --check` fails when it is out of date. The live test writes records: use a throwaway install.
+
+## License
+
+[MIT](LICENSE)
