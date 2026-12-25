@@ -106,12 +106,24 @@ fn answer(b: &mut Books, method: &str, path: &str, body: &Value) -> (u16, Value)
                             v.as_array()
                                 .into_iter()
                                 .flatten()
-                                .map(|l| json!({
-                                    "name": l["name"],
-                                    "description": if l["description"] == "" { Value::Null } else { l["description"].clone() },
-                                    "quantity": l["qty"].to_string(),
-                                    "unitCostAmount": format!("{:.2}", l["unitCost"].as_f64().unwrap_or(0.0)),
-                                }))
+                                .map(|l| {
+                                    let rate = |a: &str, b: &str| {
+                                        l.get(a)
+                                            .filter(|x| !x.is_null())
+                                            .or_else(|| l.get(b).filter(|x| !x.is_null()))
+                                            .map_or_else(|| "0".to_string(), |x| x.as_str().map_or_else(|| x.to_string(), str::to_string))
+                                    };
+                                    json!({
+                                        "name": l["name"],
+                                        "description": if l["description"] == "" { Value::Null } else { l["description"].clone() },
+                                        "quantity": l["qty"].to_string(),
+                                        "unitCostAmount": format!("{:.2}", l["unitCost"].as_f64().unwrap_or(0.0)),
+                                        "taxName1": if l["taxName1"] == "" { Value::Null } else { l["taxName1"].clone() },
+                                        "taxRate1": rate("taxPercent1", "taxRate1"),
+                                        "taxName2": if l["taxName2"] == "" { Value::Null } else { l["taxName2"].clone() },
+                                        "taxRate2": rate("taxPercent2", "taxRate2"),
+                                    })
+                                })
                                 .collect::<Vec<_>>()
                         );
                     } else if v == "" {
@@ -482,6 +494,17 @@ fn a_tax_change_that_never_arrived_is_sent_again() {
         assert_eq!(code, 0, "{r}");
         assert_eq!(s.books().writes.len(), 1, "the old tax isn't the new one: {sent}");
     }
+}
+
+#[test]
+fn lost_answer_on_update_with_tax_rate_recovers() {
+    let old = json!({"name": "Work", "description": null, "quantity": "1", "unitCostAmount": "100.00", "taxName1": "Sales Tax", "taxRate1": "5", "taxRate2": "0"});
+    let doc = json!({"id": 1, "sourceId": "1", "invoiceNumber": "0000001", "currencyCode": "USD", "version": 1, "lines": [old]});
+    let s = Server::start("tax-rate-lost", Books { invoice_doc: Some(doc), lose: 1, ..Default::default() });
+    let (code, r) = s
+        .run(&["update", "invoices", "id:1", r#"lines:=[{"name":"Work","qty":1,"unitCost":100,"taxName1":"Sales Tax","taxRate1":8}]"#], "");
+    assert_eq!(code, 0, "lost-answer update using taxRate1 must recover instead of 409ing: {r}");
+    assert_eq!(s.books().writes.len(), 1, "must not resend a saved edit");
 }
 
 #[test]

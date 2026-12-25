@@ -950,15 +950,20 @@ fn lines_match(a: &[Value], b: &[Value]) -> bool {
 /// it says no, and the change is sent again.
 fn nothing_else_differs(sent: &[Value], stored: &[Value]) -> bool {
     const COMPARED: &[&str] = &["name", "description", "qty", "unitCost", "debit", "credit"];
-    const TAXES: &[(&str, &str)] =
-        &[("taxName1", "taxName1"), ("taxPercent1", "taxRate1"), ("taxName2", "taxName2"), ("taxPercent2", "taxRate2")];
+    const TAXES: &[(&[&str], &str)] = &[
+        (&["taxName1"], "taxName1"),
+        (&["taxPercent1", "taxRate1"], "taxRate1"),
+        (&["taxName2"], "taxName2"),
+        (&["taxPercent2", "taxRate2"], "taxRate2"),
+    ];
     let none = |v: &Value| blank(v) || decimal(v) == Some(Decimal::ZERO);
     sent.iter().zip(stored).all(|(x, y)| {
-        TAXES.iter().all(|(k, at)| same(&x[*k], &y[*at]) || (none(&x[*k]) && none(&y[*at])))
-            && x.as_object()
-                .into_iter()
-                .flatten()
-                .all(|(k, v)| COMPARED.contains(&k.as_str()) || TAXES.iter().any(|(t, _)| t == k) || y.get(k).is_some_and(|w| same(v, w)))
+        TAXES.iter().all(|(ks, at)| {
+            let v = ks.iter().find_map(|k| x.get(*k).filter(|v| !v.is_null())).unwrap_or(&Value::Null);
+            same(v, &y[*at]) || (none(v) && none(&y[*at]))
+        }) && x.as_object().into_iter().flatten().all(|(k, v)| {
+            COMPARED.contains(&k.as_str()) || TAXES.iter().any(|(ks, _)| ks.contains(&k.as_str())) || y.get(k).is_some_and(|w| same(v, w))
+        })
     })
 }
 
