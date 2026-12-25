@@ -982,7 +982,12 @@ pub fn audit(api: &Api, today: Date) -> Res<Vec<Value>> {
     let unbilled = format!("/api/dashboard/unbilled-time?year={year}");
     let single = api.get_many(&["/api/expenses/duplicates", "/api/reports/trial-balance", &unbilled])?;
     let lists = std::thread::scope(|s| {
-        let a = s.spawn(|| lean_rows(api, "/api/invoices/list", OWED));
+        let a = s.spawn(|| {
+            // Archived ones are still owed: BosBooks counts them in its totals and leaves them out here.
+            let mut all = lean_rows(api, "/api/invoices/list", OWED)?;
+            all.extend(lean_rows(api, "/api/invoices/list", &[OWED, &[("view", "archived")]].concat())?);
+            Ok(all)
+        });
         let b = s.spawn(|| lean_rows(api, "/api/resources/creditNotes", &[]));
         let c = s.spawn(|| -> Res<Vec<Value>> {
             let mut out = vec![];
@@ -1023,6 +1028,7 @@ pub fn audit(api: &Api, today: Date) -> Res<Vec<Value>> {
     let late: Vec<&Value> = owed.iter().filter(|i| day(&i["dueDate"]).is_some_and(|d| d < today)).collect();
     let items = late.iter().map(|i| json!({
         "invoice": i["invoiceNumber"], "client": i["clientName"], "due": i["dueDate"], "outstanding": i["outstanding"], "currency": i["currencyCode"],
+        "note": (i["visibilityState"] == json!(2)).then_some("archived"),
         "daysLate": day(&i["dueDate"]).and_then(|d| today.since(d).ok()).map(|s| s.get_days()),
     })).collect();
     add("overdue invoices", items, sums(&late, "outstanding"), "bosbooks do send_reminder invoices <number>");
@@ -1032,7 +1038,9 @@ pub fn audit(api: &Api, today: Date) -> Res<Vec<Value>> {
         .filter(|c| {
             c["visibilityState"] != json!(1)
                 && decimal(&c["remainingAmount"]).is_some_and(|d| d > Decimal::ZERO)
-                && owed.iter().any(|i| i["clientSourceId"] == c["clientSourceId"] && i["currencyCode"] == c["currencyCode"])
+                && owed.iter().any(|i| {
+                    i["visibilityState"] != json!(2) && i["clientSourceId"] == c["clientSourceId"] && i["currencyCode"] == c["currencyCode"]
+                })
         })
         .collect();
     let items = open.iter().map(|c| json!({ "credit": c["creditNumber"], "clientId": c["clientSourceId"], "unused": c["remainingAmount"], "currency": c["currencyCode"] })).collect();

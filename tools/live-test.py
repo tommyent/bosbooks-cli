@@ -269,6 +269,12 @@ code, r = run("delete", "expenses", f"id:{gone}")
 check("delete, answer lost", code == 0 and not any(e["sourceId"] == gone for e in rows("expenses")), r)
 code, r = run("audit")
 check("audit reads the books", code == 0 and any("overdue" in f["check"] for f in r), r)
+# An archived invoice is still owed: BosBooks counts it in its totals and leaves it out of its list.
+filed = invoice(client("Filed away"), 33, "2026-01-05")
+api("POST", f"/api/resources/invoices/{filed['sourceId']}/actions/archive", {})
+late = next(f for f in run("audit")[1] if f["check"] == "overdue invoices")["totals"]["USD"]
+says = next(s for s in run("status")[1] if s["currency"] == "USD")["overdue"]
+check("audit and BosBooks agree on what is overdue, archived invoices included", float(late) == float(says), (late, says))
 pdf = f"{TMP.name}/x.pdf"
 code, r = run("pdf", "invoice", f"id:{older['sourceId']}", "-o", pdf)
 check("pdf", code == 0 and open(pdf, "rb").read(5) == b"%PDF-", r)
