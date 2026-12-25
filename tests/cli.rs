@@ -393,3 +393,32 @@ fn lost_answer_on_update_with_lines_and_normalizations_recovers() {
     assert_eq!(code, 0, "lost-answer update must recover instead of 409ing: {r}");
     assert_eq!(s.books().writes.len(), 1, "must not resend a saved edit");
 }
+
+#[test]
+fn human_approval_keeps_saved_plan_and_does_not_link_missing_upload_plan() {
+    let s = Server::start("human-approval", Books::default());
+    std::fs::create_dir_all(&s.home).unwrap();
+    let cfg = json!({
+        "current": "default",
+        "profiles": {
+            "default": { "url": s.url, "policy": { "approval": "human" } }
+        }
+    });
+    std::fs::write(s.home.join("config.json"), cfg.to_string()).unwrap();
+
+    let (code, r) = s.run(&["create", "clients", "organization=Acme Inc."], "");
+    assert_eq!((code, &r["error"]["code"]), (5, &json!("needs_person")), "{r}");
+    let hint = r["error"]["hint"].as_str().unwrap_or("");
+    let id = hint.split("bosbooks plan apply ").nth(1).unwrap_or("").trim();
+    assert!(!id.is_empty(), "expected plan apply hint: {r}");
+    let (show_code, shown) = s.run(&["plan", "show", id], "");
+    assert_eq!((show_code, shown["id"].as_str()), (0, Some(id)), "plan named in hint must exist: {shown}");
+
+    let upload_file = s.home.join("receipt.txt");
+    std::fs::write(&upload_file, "hi").unwrap();
+    let arg = format!("file=@{}", upload_file.display());
+    let (up_code, up_r) = s.run(&["call", "files.upload", &arg], "");
+    assert_eq!((up_code, &up_r["error"]["code"]), (5, &json!("needs_person")), "{up_r}");
+    let up_hint = up_r["error"]["hint"].as_str().unwrap_or("");
+    assert!(!up_hint.contains("plan apply"), "upload hint must not point to an unsaved plan: {up_r}");
+}

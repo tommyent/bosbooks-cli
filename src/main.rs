@@ -481,8 +481,9 @@ impl App {
         let o = match ran {
             Ok(o) => o,
             Err(f) => {
-                // Refused outright: nothing is left to finish, so no plan stays behind.
-                if p.state()? != "unknown" {
+                // Refused outright: nothing is left to finish, so no plan stays behind
+                // (unless it is waiting for a person to approve it at a terminal).
+                if p.state()? != "unknown" && f.code != "needs_person" {
                     p.forget()?;
                 }
                 let mut f = f;
@@ -579,7 +580,12 @@ impl App {
                 if policy.approval == Approval::Human {
                     let step = Step { title: format!("Upload {p}"), method: e.method.clone(), path: path.clone(), ..Default::default() };
                     let shown = Plan::new(api, step.title.clone(), vec![step], vec![]);
-                    plan::approve(&shown, policy, None, true, || self.ask(&shown))?;
+                    plan::approve(&shown, policy, None, true, || self.ask(&shown)).map_err(|mut f| {
+                        if f.code == "needs_person" {
+                            f.hint = Some("Run this upload command at a terminal to approve it.".into());
+                        }
+                        f
+                    })?;
                 }
                 Body::File { path: p, fields: form.as_object().into_iter().flatten().map(|(k, v)| (k.clone(), text(v))).collect() }
             }
