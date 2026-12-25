@@ -546,7 +546,7 @@ fn order(steps: &mut [Step]) {
 
 // ---- the month's work -----------------------------------------------------------------------
 
-type Planned = (Vec<Step>, Vec<String>);
+pub type Planned = (Vec<Step>, Vec<String>);
 
 fn check(path: String, at: &str, is: Value, what: String) -> Check {
     Check { path, at: at.into(), is, what }
@@ -906,6 +906,20 @@ fn pair(offers: &[(String, Value)], confidence: u32) -> Planned {
     (steps, left)
 }
 
+/// How sure a bank match must be unless --confidence says otherwise.
+pub const CONFIDENCE: u32 = 90;
+
+/// Invoices, credits and bank matches as one plan.
+pub fn month_end(api: &Api, p: Period, confidence: u32) -> Res<Planned> {
+    let (a, b, c) = std::thread::scope(|s| {
+        let a = s.spawn(|| invoices(api, None, p, "detailed", true));
+        let b = s.spawn(|| credits(api, None));
+        let c = reconcile(api, p, confidence);
+        (a.join().expect("no panic"), b.join().expect("no panic"), c)
+    });
+    Ok(join(join(a?, b?), c?))
+}
+
 /// Joins plans into one; the second's step numbers move up.
 pub fn join(a: Planned, b: Planned) -> Planned {
     let (mut steps, mut left) = a;
@@ -919,6 +933,37 @@ pub fn join(a: Planned, b: Planned) -> Planned {
 }
 
 // ---- audit ----------------------------------------------------------------------------------
+
+/// What is owed, late, drafted and unbilled: one row a currency.
+pub fn status(api: &Api, today: Date) -> Res<Vec<Value>> {
+    let unbilled = format!("/api/dashboard/unbilled-time?year={}", today.year());
+    let clients = "/api/clients/list?limit=1";
+    let mut got = api.get_many(&[clients, &unbilled])?;
+    let first = got.remove(clients).unwrap_or_default();
+    let main = text(&first["data"]["kpis"]["currency"]);
+    // One line a currency, never a sum across them.
+    let others: Vec<String> = first["data"]["balanceCurrencies"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(text)
+        .filter(|c| *c != main)
+        .map(|c| format!("{clients}&kpiCurrency={}", crate::api::encode(&c)))
+        .collect();
+    let rest = api.get_many(&others.iter().map(String::as_str).collect::<Vec<_>>())?;
+    let time = got.remove(&unbilled).unwrap_or_default();
+    let hours: Vec<&Value> = time["unbilledTime"]["byCurrency"].as_array().into_iter().flatten().collect();
+    let rows = std::iter::once(&first)
+        .chain(others.iter().filter_map(|p| rest.get(p)))
+        .map(|v| {
+            let k = &v["data"]["kpis"];
+            let t = hours.iter().find(|h| h["currency"] == k["currency"]);
+            json!({ "currency": k["currency"], "outstanding": k["outstanding"], "overdue": k["overdue"], "draft": k["draft"],
+            "unbilledTime": t.map_or(json!(0), |t| t["amount"].clone()) })
+        })
+        .collect();
+    Ok(rows)
+}
 
 /// What needs attention. It only reads, with GET alone, so a read-only token can run it.
 pub fn audit(api: &Api, today: Date) -> Res<Vec<Value>> {

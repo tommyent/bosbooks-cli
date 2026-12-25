@@ -2,6 +2,7 @@ mod api;
 mod books;
 mod catalog;
 mod config;
+mod dash;
 mod fail;
 mod out;
 mod plan;
@@ -154,6 +155,8 @@ enum Cmd {
     Status,
     /// Look for what needs attention; only reads
     Audit,
+    /// The same on one screen, with plans to review and apply
+    Dashboard,
     /// Invoice unbilled time and expenses
     #[command(subcommand)]
     Invoice(InvoiceCmd),
@@ -165,14 +168,14 @@ enum Cmd {
         #[command(flatten)]
         month: Month,
         /// Match only at or above this score, out of 100
-        #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u32).range(50..=100))]
+        #[arg(long, default_value_t = work::CONFIDENCE, value_parser = clap::value_parser!(u32).range(50..=100))]
         confidence: u32,
     },
     /// Invoices, credits and bank matches for a month, in one plan
     MonthEnd {
         #[command(flatten)]
         month: Month,
-        #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u32).range(50..=100))]
+        #[arg(long, default_value_t = work::CONFIDENCE, value_parser = clap::value_parser!(u32).range(50..=100))]
         confidence: u32,
     },
     /// Plan the changes in a JSONL file
@@ -397,6 +400,7 @@ impl App {
             }
             Cmd::Status => self.status(api),
             Cmd::Audit => self.audit(api),
+            Cmd::Dashboard => dash::run(api, policy, today(api)?),
             Cmd::Invoice(InvoiceCmd::Prepare { client, month, lines, no_expenses, .. }) => {
                 let p = Period::parse(&month.month, today(api)?)?;
                 let made = work::invoices(api, client.as_deref(), p, lines, !no_expenses)?;
@@ -417,13 +421,7 @@ impl App {
             }
             Cmd::MonthEnd { month, confidence } => {
                 let p = Period::parse(&month.month, today(api)?)?;
-                let (a, b, c) = std::thread::scope(|s| {
-                    let a = s.spawn(|| work::invoices(api, None, p, "detailed", true));
-                    let b = s.spawn(|| work::credits(api, None));
-                    let c = work::reconcile(api, p, *confidence);
-                    (a.join().expect("no panic"), b.join().expect("no panic"), c)
-                });
-                self.planned(api, policy, format!("Month end, {} to {}", p.from, p.to), work::join(work::join(a?, b?), c?), &month.go)
+                self.planned(api, policy, format!("Month end, {} to {}", p.from, p.to), work::month_end(api, p, *confidence)?, &month.go)
             }
             Cmd::Batch { file, go } => {
                 let steps = work::batch(api, &read(file)?)?;
@@ -665,33 +663,7 @@ impl App {
     // ---- looking ----
 
     fn status(&self, api: &Api) -> Res<()> {
-        let day = today(api)?;
-        let unbilled = format!("/api/dashboard/unbilled-time?year={}", day.year());
-        let clients = "/api/clients/list?limit=1";
-        let mut got = api.get_many(&[clients, &unbilled])?;
-        let first = got.remove(clients).unwrap_or_default();
-        let main = text(&first["data"]["kpis"]["currency"]);
-        // One line a currency, never a sum across them.
-        let others: Vec<String> = first["data"]["balanceCurrencies"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(text)
-            .filter(|c| *c != main)
-            .map(|c| format!("{clients}&kpiCurrency={}", api::encode(&c)))
-            .collect();
-        let rest = api.get_many(&others.iter().map(String::as_str).collect::<Vec<_>>())?;
-        let time = got.remove(&unbilled).unwrap_or_default();
-        let hours: Vec<&Value> = time["unbilledTime"]["byCurrency"].as_array().into_iter().flatten().collect();
-        let rows: Vec<Value> = std::iter::once(&first)
-            .chain(others.iter().filter_map(|p| rest.get(p)))
-            .map(|v| {
-                let k = &v["data"]["kpis"];
-                let t = hours.iter().find(|h| h["currency"] == k["currency"]);
-                json!({ "currency": k["currency"], "outstanding": k["outstanding"], "overdue": k["overdue"], "draft": k["draft"],
-                "unbilledTime": t.map_or(json!(0), |t| t["amount"].clone()) })
-            })
-            .collect();
+        let rows = work::status(api, today(api)?)?;
         if self.out.format != Format::Table {
             return self.out.show(&json!({ "data": rows }), "");
         }
