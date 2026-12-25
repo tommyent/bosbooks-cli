@@ -287,8 +287,17 @@ impl Plan {
     }
 
     pub fn discard(&self) -> Res<()> {
+        let started = || Fail::new(Exit::Refused, "plan_started", "this plan has started, and its record is what prevents a double change");
         if self.state()? != "ready" {
-            return Err(Fail::new(Exit::Refused, "plan_started", "this plan has started, and its record is what prevents a double change"));
+            return Err(started());
+        }
+        let _lock = lock(&self.id)?;
+        let state = self.state()?;
+        if state != "ready" {
+            if state == "done" {
+                let _ = std::fs::remove_file(file(&self.id, "lock")?);
+            }
+            return Err(started());
         }
         self.forget()
     }

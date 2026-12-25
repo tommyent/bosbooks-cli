@@ -356,11 +356,16 @@ fn a_plan_another_program_is_applying_can_be_read_but_not_applied() {
     held.try_lock().unwrap();
     let (code, r) = s.run(&["plan", "apply", id, "--approve", ok], "");
     assert_eq!((code, &r["error"]["code"]), (6, &json!("running")), "{r}");
+    let (code, r) = s.run(&["plan", "discard", id], "");
+    assert_eq!((code, &r["error"]["code"]), (6, &json!("running")), "{r}");
     assert!(s.books().writes.is_empty());
     assert_eq!(s.run(&["plan", "show", id], "").0, 0);
     drop(held);
     let (code, r) = s.run(&["plan", "apply", id, "--approve", ok], "");
     assert_eq!((code, &r["verified"]), (0, &json!(true)), "{r}");
+    assert!(!s.home.join("plans").join(format!("{id}.lock")).exists());
+    let (code, r) = s.run(&["plan", "discard", id], "");
+    assert_eq!((code, &r["error"]["code"]), (5, &json!("plan_started")), "{r}");
     assert!(!s.home.join("plans").join(format!("{id}.lock")).exists());
 }
 
@@ -368,10 +373,15 @@ fn a_plan_another_program_is_applying_can_be_read_but_not_applied() {
 fn a_plan_the_books_have_outrun_sends_nothing() {
     let s = Server::start("stale", owing());
     let (_, p) = s.run(&["credits", "apply", "--all"], "");
+    let id = p["id"].as_str().unwrap();
     s.books().outstanding = 80.0;
-    let (code, r) = s.run(&["plan", "apply", p["id"].as_str().unwrap(), "--approve", p["code"].as_str().unwrap()], "");
+    let (code, r) = s.run(&["plan", "apply", id, "--approve", p["code"].as_str().unwrap()], "");
     assert_eq!((code, &r["error"]["code"]), (6, &json!("stale")), "{r}");
     assert!(s.books().writes.is_empty());
+    assert_eq!(s.run(&["plan", "discard", id], "").0, 0);
+    for ext in ["json", "log", "lock"] {
+        assert!(!s.home.join("plans").join(format!("{id}.{ext}")).exists(), "{ext} left behind");
+    }
 }
 
 #[test]
