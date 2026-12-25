@@ -50,6 +50,9 @@ pub enum Body<'a> {
 /// The largest answer kept in memory (a full backup or export).
 const MAX_ANSWER: u64 = 2 * 1024 * 1024 * 1024;
 
+/// Long enough for 50 MB on a slow connection.
+const UPLOAD_TIME: Duration = Duration::from_secs(900);
+
 /// Percent-encodes one path segment or query value.
 pub fn encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -172,13 +175,22 @@ impl Api {
             Body::None if method == "GET" || method == "DELETE" => self.agent.run(req.body(()).map_err(built)?),
             Body::None => self.agent.run(req.header("Content-Type", "application/json").body("{}".to_string()).map_err(built)?),
             Body::Json(v) => self.agent.run(req.header("Content-Type", "application/json").body(v.to_string()).map_err(built)?),
+            // Project files may be up to 50 MB, which BosBooks takes only as the raw body.
+            Body::File { path, .. } if url.contains("/projects/") && url.ends_with("/files") => {
+                let cant = |e: std::io::Error| stop(Fail::new(Exit::Usage, "file", format!("can't read {path}: {e}")));
+                let file = std::fs::File::open(path).map_err(cant)?;
+                let name = std::path::Path::new(path).file_name().unwrap_or_default().to_string_lossy();
+                let req =
+                    req.header("Content-Type", "application/octet-stream").header("X-Filename", encode(&name)).body(file).map_err(built)?;
+                self.agent.run(self.agent.configure_request(req).timeout_global(Some(UPLOAD_TIME)).build())
+            }
             Body::File { path, fields } => {
                 let mut form = ureq::unversioned::multipart::Form::new();
                 for (k, v) in fields {
                     form = form.text(k, v);
                 }
                 form = form.file("file", path).map_err(|e| stop(Fail::new(Exit::Usage, "file", format!("can't read {path}: {e}"))))?;
-                let mut post = self.agent.post(url).header("Accept", "application/json");
+                let mut post = self.agent.post(url).config().timeout_global(Some(UPLOAD_TIME)).build().header("Accept", "application/json");
                 if let Some(t) = &self.token {
                     post = post.header("Authorization", format!("Bearer {t}"));
                 }

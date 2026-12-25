@@ -5,6 +5,9 @@ It writes test records, so only point it at a throwaway install:
 
     BOSBOOKS_URL=http://127.0.0.1:5173 BOSBOOKS_TOKEN=... tools/live-test.py path/to/bosbooks
 
+One that isn't on this computer also needs BOSBOOKS_TEST_SITE=<its host name>. The test changes only
+records it made itself, and gives its clients no email address.
+
 Between the CLI and the server sits a proxy that loses the answer to the first try of every
 write, and takes out the request ids the server only remembers for a while.
 """
@@ -13,8 +16,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 URL, TOKEN, CLI = os.environ["BOSBOOKS_URL"].rstrip("/"), os.environ["BOSBOOKS_TOKEN"], os.path.abspath(sys.argv[1])
 HOST = urllib.parse.urlparse(URL)
-if HOST.hostname not in ("127.0.0.1", "localhost"):
-    sys.exit("this test writes records: only a local install, please")
+if HOST.hostname not in ("127.0.0.1", "localhost", os.environ.get("BOSBOOKS_TEST_SITE")):
+    sys.exit("this test writes records: set BOSBOOKS_TEST_SITE to the host name if that is a throwaway install")
+CONNECT = http.client.HTTPSConnection if HOST.scheme == "https" else http.client.HTTPConnection
 TAG = "T" + uuid.uuid4().hex[:6]
 TMP = tempfile.TemporaryDirectory()
 fails = []
@@ -59,7 +63,7 @@ class Lossy(BaseHTTPRequestHandler):
                 lost = Lossy.lose and (self.command, self.path, body) not in self.seen
                 self.seen.add((self.command, self.path, body))
             time.sleep(Lossy.slow)
-        up = http.client.HTTPConnection(HOST.hostname, HOST.port or 80, timeout=60)
+        up = CONNECT(HOST.hostname, HOST.port, timeout=60)
         up.request(self.command, self.path, body or None, {k: v for k, v in self.headers.items() if k.lower() in ("accept", "authorization", "content-type", "x-bosbooks-business")})
         r = up.getresponse()
         data = r.read()
@@ -106,7 +110,7 @@ def apply(plan, *more, **kw):
 
 
 def client(name, currency="USD"):
-    return make("clients", organization=f"{TAG} {name}", email="jane@example.com", currencyCode=currency)["sourceId"]
+    return make("clients", organization=f"{TAG} {name}", currencyCode=currency)["sourceId"]
 
 
 def invoice(client, amount, day, currency="USD"):
@@ -155,6 +159,8 @@ lines = {t["amount"]: t["id"] for t in bank["transactions"]}
 code, plan = run("reconcile", "--month", "2026-10")
 mine = [s for s in plan["steps"] if TAG in s["title"]]
 check("reconcile: takes the clear matches and leaves the payment that fits twice", len(mine) == 2 and any(TAG in l and "equally well" in l for l in plan["left_out"]), plan)
+if len(mine) != len(plan["steps"]):
+    sys.exit("stopped: the site has bank lines of its own for 2026-10, and this test changes only its own")
 code, r = apply(plan)
 matched = [api("GET", f"/api/banking/transactions/{urllib.parse.quote(i, safe='')}/match")["transaction"]["match"] for i in lines.values()]
 check("reconcile: both matched to the right payment, verified", code == 0 and r["verified"] and sorted(m["sourceId"] for m in matched if m) == sorted(p["sourceId"] for p in pays), [r, matched])
@@ -266,6 +272,15 @@ check("audit reads the books", code == 0 and any("overdue" in f["check"] for f i
 pdf = f"{TMP.name}/x.pdf"
 code, r = run("pdf", "invoice", f"id:{older['sourceId']}", "-o", pdf)
 check("pdf", code == 0 and open(pdf, "rb").read(5) == b"%PDF-", r)
+
+# Over 10 MB BosBooks takes a project file only as the raw body.
+big, back = f"{TMP.name}/Übergabe & plan.txt", f"{TMP.name}/back.txt"
+with open(big, "w") as f:
+    f.write("Made-up line for a big file.\n" * 400_000)
+code, r = run("call", "projects.files.post", f"sourceId={project}", f"file=@{big}", direct=True)
+check("an 11 MB project file goes up under its own name", code == 0 and r["filename"] == "Übergabe & plan.txt", r)
+code, _ = run("call", "attachments.locate", f"sourceId={project}", f"fileSourceId={r.get('fileSourceId')}", "-o", back, direct=True)
+check("and comes back the same", code == 0 and open(big, "rb").read() == open(back, "rb").read())
 
 print(f"\n{'FAILED: ' + '; '.join(fails) if fails else 'All passed.'}")
 sys.exit(bool(fails))
