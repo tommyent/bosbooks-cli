@@ -41,6 +41,10 @@ If the connection drops or the computer sleeps halfway, run `bosbooks plan apply
 | `month-end --month last` | All three |
 | `batch changes.jsonl` | Your own list; `bosbooks batch --help` shows the format |
 
+## The dashboard
+
+`bosbooks dashboard` shows what is owed and what needs attention on one screen. Press `p` on a finding to get the plan that settles it, or `m` for the whole month-end; `[` and `]` change the month. A plan is applied only after you type `yes`, with the same checks and limits as the commands.
+
 ## Everything else
 
 ```sh

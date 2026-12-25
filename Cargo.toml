@@ -8,6 +8,7 @@ clap = { version = "4.6.10", features = ["derive"] }
 clap_complete = "4.6.12"
 jiff = "1.1.1"
 keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native"] }
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 rpassword = "8.0.0"
 rust_decimal = "1.43.0"
 serde = { version = "1.0.230", features = ["derive"] }
