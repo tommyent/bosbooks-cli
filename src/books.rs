@@ -38,7 +38,11 @@ pub fn all_rows(api: &Api, path: &str, query: &[(&str, &str)]) -> Res<Vec<Value>
         out.extend(rows);
         if n < PAGE {
             let mut seen = HashSet::new();
-            let twice = out.iter().filter_map(|r| r["sourceId"].as_str()).any(|id| !seen.insert(id));
+            let twice = out
+                .iter()
+                .map(|r| (r["sourceId"].as_str(), r["id"].as_i64()))
+                .filter(|(s, id)| s.is_some() || id.is_some())
+                .any(|k| !seen.insert(k));
             if twice || total.is_some_and(|t| t != out.len() as u64) {
                 return Err(changed());
             }

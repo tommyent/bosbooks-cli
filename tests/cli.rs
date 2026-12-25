@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Default)]
 struct Books {
     clients: Vec<Value>,
+    client_contacts: Vec<Value>,
     payments: Vec<Value>,
     owed_invoices: Vec<Value>,
     /// How many unpaid invoices it says there are, when that isn't how many it hands out.
@@ -51,6 +52,7 @@ fn answer(b: &mut Books, method: &str, path: &str, body: &Value) -> (u16, Value)
         ("GET", "/api/health") => (200, json!({"ok": true})),
         ("GET", "/api/clients/pick") => (200, json!({"data": b.clients})),
         ("GET", "/api/resources/clients") => (200, json!({"data": if first { b.clients.clone() } else { vec![] }})),
+        ("GET", "/api/resources/clientContacts") => (200, json!({"data": if first { b.client_contacts.clone() } else { vec![] }})),
         ("GET", "/api/resources/payments") => (200, json!({"data": if first { b.payments.clone() } else { vec![] }})),
         ("POST", "/api/resources/clients" | "/api/resources/payments") => {
             let list = if path.ends_with("clients") { &mut b.clients } else { &mut b.payments };
@@ -412,6 +414,22 @@ fn a_list_that_shrinks_between_pages_makes_no_plan() {
         let (code, p) = s.run(&["credits", "apply", "--all"], "");
         assert_eq!((code, &p["error"]["code"]), (6, &json!("list_changed")), "{name}: {p}");
     }
+}
+
+#[test]
+fn child_resources_with_shared_source_id_still_list_all() {
+    let rows = vec![
+        json!({"id": 1, "clientSourceId": "1", "sourceId": "primary", "firstName": "Alice", "email": "alice@example.com"}),
+        json!({"id": 2, "clientSourceId": "2", "sourceId": "primary", "firstName": "Bob", "email": "bob@example.com"}),
+    ];
+    let s = Server::start("contacts-ok", Books { client_contacts: rows.clone(), ..Default::default() });
+    let (code, r) = s.run(&["list", "clientContacts", "--all"], "");
+    assert_eq!((code, r.as_array().map(Vec::len)), (0, Some(2)), "{r}");
+
+    let dup = vec![rows[0].clone(), rows[0].clone()];
+    let s = Server::start("contacts-dup", Books { client_contacts: dup, ..Default::default() });
+    let (code, r) = s.run(&["list", "clientContacts", "--all"], "");
+    assert_eq!((code, &r["error"]["code"]), (6, &json!("list_changed")), "{r}");
 }
 
 #[test]
