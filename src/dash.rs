@@ -42,7 +42,7 @@ enum Msg {
     Loaded(Res<(Vec<Value>, Vec<Value>)>),
     Planned(Res<Plan>),
     Said(String),
-    Applied(Res<Outcome>),
+    Applied(Res<Outcome>, bool),
 }
 
 struct Dash {
@@ -61,6 +61,8 @@ struct Dash {
     applying: bool,
     /// The last thing that happened, and whether it went wrong.
     note: Option<(String, bool)>,
+    /// Keep `note` if an automatic post-apply refresh fails.
+    keep_note: bool,
 }
 
 /// The plan that settles a finding, if one does.
@@ -92,6 +94,24 @@ fn sums(totals: &Value) -> String {
     all.join(", ")
 }
 
+fn wrapped_lines(s: &str, width: u16) -> u16 {
+    let w = width.max(1) as usize;
+    let (mut lines, mut col) = (1usize, 0usize);
+    for word in s.split_whitespace() {
+        let len = word.chars().count();
+        if col > 0 && col + 1 + len <= w {
+            col += 1 + len;
+        } else {
+            if col > 0 {
+                lines += 1;
+            }
+            lines += (len - 1) / w;
+            col = (len - 1) % w + 1;
+        }
+    }
+    lines as u16
+}
+
 impl Dash {
     fn new(title: String, read_only: bool, today: Date) -> Dash {
         Dash {
@@ -109,6 +129,7 @@ impl Dash {
             busy: None,
             applying: false,
             note: None,
+            keep_note: false,
         }
     }
 
@@ -200,6 +221,7 @@ impl Dash {
                 self.check.select((n > 0).then(|| self.check.selected().unwrap_or(0).min(n - 1)));
                 self.in_items = false;
                 self.item.select(None);
+                self.keep_note = false;
             }
             Msg::Planned(Ok(p)) if p.steps.is_empty() => {
                 let why = if p.left_out.is_empty() { String::new() } else { format!(" Left for you: {}", p.left_out.join("; ")) };
@@ -209,8 +231,9 @@ impl Dash {
                 (self.plan, self.scroll, self.note) = (Some(p), 0, None);
                 self.typed.clear();
             }
-            Msg::Applied(Ok(o)) => {
+            Msg::Applied(Ok(o), _) => {
                 self.plan = None;
+                self.keep_note = !o.problems.is_empty();
                 self.note = Some(if o.problems.is_empty() {
                     (format!("{} done. Verified: the books say what the plan said.", changes(o.done)), false)
                 } else {
@@ -219,10 +242,20 @@ impl Dash {
                 (self.busy, self.applying) = (None, false);
                 return true;
             }
-            Msg::Loaded(Err(f)) | Msg::Planned(Err(f)) => self.note = Some((f.message, true)),
-            Msg::Applied(Err(f)) => {
+            Msg::Loaded(Err(f)) => {
+                if !self.keep_note {
+                    self.note = Some((f.message, true));
+                }
+                self.keep_note = false;
+            }
+            Msg::Planned(Err(f)) => self.note = Some((f.message, true)),
+            Msg::Applied(Err(f), started) => {
+                let reload = started && f.exit != Exit::Network;
                 self.note = Some((format!("{} {}", f.message, f.hint.unwrap_or_default()), true));
                 self.plan = None;
+                self.keep_note = reload;
+                (self.busy, self.applying) = (None, false);
+                return reload;
             }
         }
         (self.busy, self.applying) = (None, false);
@@ -232,11 +265,14 @@ impl Dash {
     fn draw(&mut self, f: &mut Frame) {
         let bold = Style::new().add_modifier(Modifier::BOLD);
         let rows = self.money.len().max(1) as u16 + 1;
+        let note_text = self.busy.as_deref().or_else(|| self.note.as_ref().map(|(s, _)| s.as_str()));
+        let max_note = f.area().height.saturating_sub(rows + 5).clamp(2, 5);
+        let note_h = note_text.map(|s| wrapped_lines(&out::clean(s), f.area().width)).unwrap_or(2).clamp(2, max_note);
         let [head, sums_at, body, note_at, keys] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(rows + 1),
             Constraint::Min(3),
-            Constraint::Length(2),
+            Constraint::Length(note_h),
             Constraint::Length(1),
         ])
         .areas(f.area());
@@ -431,7 +467,14 @@ pub fn run(api: &Api, policy: &Policy, today: Date) -> Res<()> {
                         let say = |m: &str| drop(tx.send(Msg::Said(m.to_string())));
                         let done = plan::approve(&p, policy, None, false, || Some(true))
                             .and_then(|()| Runner { api, plan: &p, jobs: 4, say: &say }.apply(policy));
-                        drop(tx.send(Msg::Applied(done)));
+                        let started = match &done {
+                            Err(f) if f.code != "running" && p.state().ok() == Some("ready") => {
+                                let _ = p.forget();
+                                false
+                            }
+                            _ => true,
+                        };
+                        drop(tx.send(Msg::Applied(done, started)));
                     });
                 }
             }
@@ -508,5 +551,25 @@ mod tests {
         p(&mut d);
         "yes".chars().for_each(|c| assert_eq!(d.key(KeyCode::Char(c)), Do::Nothing));
         assert_eq!(d.key(KeyCode::Enter), Do::Nothing, "read-only applies nothing");
+    }
+
+    #[test]
+    fn failed_apply_keeps_recovery_plan_id_visible() {
+        let mut d = dash(false);
+        let err =
+            Fail::new(Exit::Server, "server", "step 2 (Apply credit 0000001 to invoice 0000007 (Acme Inc.)): the server answered 500")
+                .hint("1 of 5 steps are done. After fixing the cause: bosbooks plan apply 20261225-a1b2c3");
+        assert!(d.hear(Msg::Applied(Err(err), true)), "partial apply should refresh the books");
+        let s = screen(&mut d, 80, 24);
+        assert!(s.contains("bosbooks plan apply") && s.contains("20261225-a1b2c3"), "recovery plan id clipped on 80x24:\n{s}");
+        // A failed follow-up refresh must not overwrite the recovery hint.
+        d.hear(Msg::Loaded(Err(Fail::new(Exit::Network, "network", "offline"))));
+        assert!(screen(&mut d, 80, 24).contains("20261225-a1b2c3"));
+        let _ = screen(&mut d, 12, 5);
+
+        let refused = Fail::new(Exit::Refused, "over_limit", "over limit");
+        assert!(!d.hear(Msg::Applied(Err(refused), false)), "refused before start needs no refresh");
+        let net = Fail::new(Exit::Network, "unknown_outcome", "sent 3 times without an answer");
+        assert!(!d.hear(Msg::Applied(Err(net), true)), "network failure doesn't immediately reload");
     }
 }
