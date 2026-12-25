@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 struct Books {
     clients: Vec<Value>,
     payments: Vec<Value>,
+    owed_invoices: Vec<Value>,
     credits_applied: Vec<Value>,
     outstanding: f64,
     credit: f64,
@@ -56,7 +57,21 @@ fn answer(b: &mut Books, method: &str, path: &str, body: &Value) -> (u16, Value)
             list.push(r.clone());
             (201, json!({"ok": true, "data": r}))
         }
-        ("GET", "/api/invoices/list") => (200, json!({"data": {"rows": [invoice(b)], "total": 1}})),
+        ("GET", "/api/invoices/list") => {
+            if b.owed_invoices.is_empty() {
+                (200, json!({"data": {"rows": [invoice(b)], "total": 1}}))
+            } else {
+                let param = |k: &str| {
+                    query.split('&').find_map(|p| p.split_once('=').filter(|(a, _)| *a == k).and_then(|(_, v)| v.parse::<usize>().ok()))
+                };
+                let offset = param("offset").unwrap_or(0);
+                let limit = param("limit").unwrap_or(30);
+                let rows: Vec<Value> = b.owed_invoices.iter().skip(offset).take(limit).cloned().collect();
+                let n = rows.len();
+                // BosBooks's owed picker returns the page size in `total`, not the full match count.
+                (200, json!({"data": {"rows": rows, "total": n}}))
+            }
+        }
         ("GET", "/api/resources/creditNotes") => (200, json!({"data": [note(b)]})),
         ("GET", "/api/resources/invoices/1") => (200, json!({"data": invoice(b)})),
         ("GET", "/api/resources/creditNotes/9") => (200, json!({"data": note(b)})),
@@ -271,4 +286,29 @@ fn a_batch_keeps_its_order_and_names() {
     let b = s.books();
     assert_eq!((b.clients.len(), b.payments.len()), (1, 2), "two equal payments stay two");
     assert!(b.payments.iter().all(|p| p["clientSourceId"] == "1"));
+}
+
+#[test]
+fn credits_read_past_200_owed_invoices() {
+    // Newest first, as BosBooks returns `/api/invoices/list?owed=1`; oldest sits past page 1.
+    let mut owed = vec![];
+    for i in 0..205 {
+        let day = format!("{:04}-{:02}-{:02}", 2026 - i / 300, 12 - (i % 300) / 28, 28 - (i % 28));
+        owed.push(json!({
+            "id": 1000 - i,
+            "sourceId": (1000 - i).to_string(),
+            "invoiceNumber": format!("{:07}", 1000 - i),
+            "clientSourceId": "1",
+            "clientName": "Acme Inc.",
+            "currencyCode": "USD",
+            "createDate": day,
+            "outstanding": "100.00",
+        }));
+    }
+    owed[204]["createDate"] = json!("2020-01-01");
+    owed[204]["invoiceNumber"] = json!("OLDEST");
+    let s = Server::start("owed-pages", Books { owed_invoices: owed, credit: 25.0, ..Default::default() });
+    let (code, p) = s.run(&["credits", "apply", "--all"], "");
+    assert_eq!(code, 0, "{p}");
+    assert!(p["steps"][0]["title"].as_str().unwrap_or("").contains("OLDEST"), "missed page 2: {p}");
 }

@@ -17,14 +17,13 @@ pub fn all_rows(api: &Api, path: &str, query: &[(&str, &str)]) -> Res<Vec<Value>
         let mut q = query.to_vec();
         q.extend([("limit", limit.as_str()), ("offset", offset.as_str())]);
         let mut v = api.get_q(path, &q)?;
-        let total = v.pointer("/data/total").and_then(Value::as_u64);
         let slot = if v["data"].is_array() { "/data" } else { "/data/rows" };
         let Some(Value::Array(rows)) = v.pointer_mut(slot).map(Value::take) else {
             return Err(Fail::new(Exit::Server, "shape", format!("{path} didn't answer with a list")));
         };
         let n = rows.len();
         out.extend(rows);
-        if n < PAGE || total.is_some_and(|t| out.len() as u64 >= t) {
+        if n < PAGE {
             return Ok(out);
         }
     }
