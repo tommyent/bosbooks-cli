@@ -176,7 +176,7 @@ impl Api {
             Body::None => self.agent.run(req.header("Content-Type", "application/json").body("{}".to_string()).map_err(built)?),
             Body::Json(v) => self.agent.run(req.header("Content-Type", "application/json").body(v.to_string()).map_err(built)?),
             // Project files may be up to 50 MB, which BosBooks takes only as the raw body.
-            Body::File { path, .. } if url.contains("/projects/") && url.ends_with("/files") => {
+            Body::File { path, .. } if url.split('?').next().is_some_and(|u| u.contains("/projects/") && u.ends_with("/files")) => {
                 let cant = |e: std::io::Error| stop(Fail::new(Exit::Usage, "file", format!("can't read {path}: {e}")));
                 let file = std::fs::File::open(path).map_err(cant)?;
                 let name = std::path::Path::new(path).file_name().unwrap_or_default().to_string_lossy();

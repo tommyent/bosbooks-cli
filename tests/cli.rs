@@ -21,6 +21,7 @@ struct Books {
     credits_applied: Vec<Value>,
     bank_match: Value,
     invoice_doc: Option<Value>,
+    last_upload: Option<(String, Option<String>, usize, Vec<u8>)>,
     outstanding: f64,
     credit: f64,
     /// Every write that arrived.
@@ -165,6 +166,7 @@ fn answer(b: &mut Books, method: &str, path: &str, body: &Value) -> (u16, Value)
         ("POST", "/api/expenses/duplicates/check") => {
             (200, json!({"ok": true, "data": [{"sourceId": "9", "vendor": "Acme", "amount": "42.00"}]}))
         }
+        ("POST", "/api/projects/7/files" | "/api/portal/projects/7/files") => (201, json!({"ok": true, "fileSourceId": "f1"})),
         _ => (404, json!({"ok": false, "error": "Not found"})),
     }
 }
@@ -177,19 +179,29 @@ fn serve(mut s: TcpStream, books: &Mutex<Books>) {
             return;
         }
         let mut length = 0;
+        let mut content_type = String::new();
+        let mut x_filename = None;
         loop {
             let mut h = String::new();
             r.read_line(&mut h).unwrap();
             if h.trim().is_empty() {
                 break;
             }
-            if let Some(n) = h.to_lowercase().strip_prefix("content-length:") {
+            let low = h.to_lowercase();
+            if let Some(n) = low.strip_prefix("content-length:") {
                 length = n.trim().parse().unwrap();
+            } else if let Some((_, v)) = h.split_once(':') {
+                let k = low.split(':').next().unwrap_or("");
+                if k == "content-type" {
+                    content_type = v.trim().to_string();
+                } else if k == "x-filename" {
+                    x_filename = Some(v.trim().to_string());
+                }
             }
         }
-        let mut body = vec![0; length];
-        r.read_exact(&mut body).unwrap();
-        let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let mut raw_body = vec![0; length];
+        r.read_exact(&mut raw_body).unwrap();
+        let body: Value = serde_json::from_slice(&raw_body).unwrap_or(Value::Null);
         let mut parts = line.split(' ');
         let (method, path) = (parts.next().unwrap(), parts.next().unwrap());
         let (status, v) = {
@@ -200,6 +212,9 @@ fn serve(mut s: TcpStream, books: &Mutex<Books>) {
                     return;
                 }
                 b.writes.push(format!("{method} {path}"));
+                if path.contains("/files") {
+                    b.last_upload = Some((content_type, x_filename, length, raw_body));
+                }
             }
             let a = answer(&mut b, method, path, &body);
             if method != "GET" && b.lose > 0 {
@@ -550,4 +565,19 @@ fn non_get_commands_keep_nested_objects_and_arrays_in_output() {
 
     let (code, r) = s.run(&["update", "invoices", "id:1", r#"lines:=[{"name":"Design","description":"","qty":2,"unitCost":50}]"#], "");
     assert_eq!((code, &r["lines"][0]["name"]), (0, &json!("Design")), "{r}");
+}
+
+#[test]
+fn portal_project_file_upload_with_query_uses_raw_body() {
+    let s = Server::start("portal-upload", Books::default());
+    std::fs::create_dir_all(&s.home).unwrap();
+    let f = s.home.join("plan & notes.txt");
+    std::fs::write(&f, b"hello project").unwrap();
+    let arg = format!("file=@{}", f.display());
+    let (code, r) = s.run(&["call", "portal.projectFileUpload", "projectSourceId=7", "forPost=true", &arg], "");
+    assert_eq!(code, 0, "{r}");
+    let (ct, name, len, bytes) = s.books().last_upload.clone().expect("upload received");
+    assert_eq!(ct, "application/octet-stream", "must send raw body, not multipart");
+    assert_eq!(name.as_deref(), Some("plan%20%26%20notes.txt"));
+    assert_eq!((len, bytes.as_slice()), (13, b"hello project".as_slice()));
 }
