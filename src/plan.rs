@@ -161,6 +161,19 @@ fn file(id: &str, ext: &str) -> Res<PathBuf> {
     Ok(if done.exists() { done } else { plans.join(format!("{id}.{ext}")) })
 }
 
+/// Held while a plan's journal is written, so that two programs never apply it at once. It has a file
+/// of its own because Windows lets nobody else read a locked one.
+fn lock(id: &str) -> Res<std::fs::File> {
+    let f = private_options().create(true).write(true).truncate(false).open(file(id, "lock")?)?;
+    match f.try_lock() {
+        Ok(()) => Ok(f),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            Err(Fail::new(Exit::Conflict, "running", "this plan is being applied by another process"))
+        }
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
 impl Plan {
     pub fn new(api: &Api, title: impl Into<String>, steps: Vec<Step>, left_out: Vec<String>) -> Plan {
         let now = jiff::ZonedDateTime::now();
@@ -264,7 +277,7 @@ impl Plan {
 
     /// Removes a change that was refused, with its journal.
     pub fn forget(&self) -> Res<()> {
-        for ext in ["json", "log"] {
+        for ext in ["json", "log", "lock"] {
             let f = file(&self.id, ext)?;
             if f.exists() {
                 std::fs::remove_file(f)?;
@@ -277,8 +290,7 @@ impl Plan {
         if self.state()? != "ready" {
             return Err(Fail::new(Exit::Refused, "plan_started", "this plan has started, and its record is what prevents a double change"));
         }
-        std::fs::remove_file(file(&self.id, "json")?)?;
-        Ok(())
+        self.forget()
     }
 }
 
@@ -385,8 +397,8 @@ impl Runner<'_> {
         }
 
         crate::config::make_private_dir(&home()?.join("plans"))?;
+        let _lock = lock(&plan.id)?;
         let log = private_options().create(true).append(true).open(file(&plan.id, "log")?)?;
-        log.try_lock().map_err(|_| Fail::new(Exit::Conflict, "running", "this plan is being applied by another process"))?;
         let ends_whole = std::fs::read(file(&plan.id, "log")?)?.last().is_none_or(|b| *b == b'\n');
         let log = Mutex::new(log);
         if !ends_whole {
@@ -572,6 +584,8 @@ impl Runner<'_> {
                 std::fs::rename(from, dir.join(format!("{}.{ext}", self.plan.id)))?;
             }
         }
+        // Every step is in the journal by now, so whoever comes next finds nothing left to do.
+        let _ = std::fs::remove_file(file(&self.plan.id, "lock")?);
         Ok(())
     }
 
@@ -840,6 +854,7 @@ fn made_by_plans(but: &Plan, resource: &str) -> Res<HashSet<String>> {
 
 /// A person's word on a step nothing in the books can settle.
 pub fn settle(plan: &Plan, step: usize, done: bool) -> Res<()> {
+    let _lock = lock(&plan.id)?;
     let i = step.checked_sub(1).filter(|i| *i < plan.steps.len()).ok_or_else(|| Fail::usage(format!("the plan has no step {step}")))?;
     if !Progress::read(plan)?.sending.contains(&i) {
         return Err(Fail::new(Exit::Conflict, "not_unknown", format!("step {step}'s outcome is already known")));
@@ -850,7 +865,6 @@ pub fn settle(plan: &Plan, step: usize, done: bool) -> Res<()> {
         Entry::Refused { step: i, message: "settled by a person: it didn't happen".into() }
     };
     let mut f = private_options().append(true).open(file(&plan.id, "log")?)?;
-    f.try_lock().map_err(|_| Fail::new(Exit::Conflict, "running", "this plan is being applied by another process"))?;
     f.write_all(format!("\n{}\n", serde_json::to_string(&e).expect("plain data")).as_bytes())?;
     f.sync_data()?;
     Ok(())
