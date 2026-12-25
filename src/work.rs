@@ -46,20 +46,65 @@ const MONEY_ACTIONS: &[&str] = &[
 /// Actions that only set something, so a repeat changes nothing more.
 const REPEATABLE: &[&str] = &["mark_sent", "archive", "restore", "undelete", "accept", "decline", "mark_billed", "mark_unbilled"];
 
+fn money_val(v: &Value) -> Option<Decimal> {
+    decimal(v).or_else(|| decimal(&v["amount"]))
+}
+
+fn lines_amount(lines: &[Value]) -> Option<Decimal> {
+    if lines.is_empty() {
+        return None;
+    }
+    let (mut debits, mut credits, mut saw_dc) = (Decimal::ZERO, Decimal::ZERO, false);
+    let (mut sum, mut saw_regular) = (Decimal::ZERO, false);
+    for l in lines {
+        let d = ["debit", "debitAmount", "debit_amount"].iter().find_map(|k| money_val(&l[*k]));
+        let c = ["credit", "creditAmount", "credit_amount"].iter().find_map(|k| money_val(&l[*k]));
+        if d.is_some() || c.is_some() {
+            saw_dc = true;
+            debits += d.unwrap_or_default().abs();
+            credits += c.unwrap_or_default().abs();
+            continue;
+        }
+        let unit = ["unitCost", "unitCostAmount", "unit_cost", "rate"].iter().find_map(|k| money_val(&l[*k]));
+        let qty = ["qty", "quantity"].iter().find_map(|k| decimal(&l[*k])).unwrap_or(Decimal::ONE);
+        let one = unit.map(|u| (u * qty).abs()).or_else(|| money_val(&l["amount"]).map(|a| a.abs()))?;
+        saw_regular = true;
+        sum += one;
+    }
+    if saw_dc && !saw_regular {
+        Some(debits.max(credits))
+    } else if saw_dc {
+        Some(sum + debits.max(credits))
+    } else {
+        Some(sum)
+    }
+}
+
 /// The amount a body states: its own, its lines', or every amount inside it.
 fn amount_in(body: &Value) -> Option<Decimal> {
-    if let Some(a) = decimal(&body["amount"]) {
+    let parsed_lines: Option<Value> = body
+        .get("linesJson")
+        .or_else(|| body.get("lines_json"))
+        .and_then(|v| v.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()).or_else(|| Some(v.clone())));
+    let raw_lines = body
+        .get("lines")
+        .or_else(|| body.get("details"))
+        .or_else(|| body.get("entries"))
+        .or(parsed_lines.as_ref())
+        .filter(|v| !v.is_null());
+    let own = money_val(&body["amount"]);
+    if let Some(v) = raw_lines {
+        let lines = v.as_array().and_then(|a| lines_amount(a))?;
+        return Some(match own {
+            Some(a) if a.abs() > lines => a,
+            _ => lines,
+        });
+    }
+    if let Some(a) = own {
         return Some(a);
     }
-    if let Some(lines) = body["lines"].as_array() {
-        return lines
-            .iter()
-            .map(|l| {
-                let unit = ["unitCost", "unitCostAmount", "unit_cost", "rate"].iter().find_map(|k| decimal(&l[*k]));
-                let qty = ["qty", "quantity"].iter().find_map(|k| decimal(&l[*k])).unwrap_or(Decimal::ONE);
-                unit.map(|u| (u * qty).abs()).or_else(|| decimal(&l["amount"]).map(|a| a.abs()))
-            })
-            .sum();
+    if let Some(dc) = ["totalDebit", "totalCredit"].iter().filter_map(|k| money_val(&body[*k]).map(|a| a.abs())).max() {
+        return Some(dc);
     }
     fn walk(v: &Value, sum: &mut Option<Decimal>) {
         match v {
@@ -74,6 +119,26 @@ fn amount_in(body: &Value) -> Option<Decimal> {
     let mut sum = None;
     walk(body, &mut sum);
     sum
+}
+
+fn touches_money(body: &Value) -> bool {
+    let Some(o) = body.as_object() else { return false };
+    o.keys().any(|k| {
+        let low = k.to_lowercase();
+        matches!(
+            low.as_str(),
+            "lines"
+                | "linesjson"
+                | "lines_json"
+                | "details"
+                | "entries"
+                | "discountvalue"
+                | "discounttotal"
+                | "depositpercentage"
+                | "markuppercent"
+                | "rate"
+        ) || ["amount", "debit", "credit", "price", "cost"].iter().any(|w| low.contains(w))
+    })
 }
 
 fn currency_in(body: &Value) -> Option<String> {
@@ -169,10 +234,11 @@ impl<'a> Names<'a> {
             }
             record = Some(v["data"].take());
         }
-        let amount = amount_in(&body).filter(|_| MONEY.contains(&r));
+        let is_money = MONEY.contains(&r);
+        let amount = amount_in(&body).filter(|_| is_money);
         Ok(Step {
             title: format!("Change {} {}", one(r), record.as_ref().map_or(name, |v| label(r, v))),
-            money: amount.is_some(),
+            money: amount.is_some() || (is_money && touches_money(&body)),
             amount,
             currency: currency_in(&body).or_else(|| record.as_ref().and_then(currency_in)),
             method: "PUT".into(),
@@ -214,7 +280,8 @@ impl<'a> Names<'a> {
         let mut body = Value::Object(self.fields(None, values)?);
         let (id, name, record) = if said == "all" { ("all".to_string(), "all".to_string(), None) } else { self.target(r, said)? };
         let rec = record.unwrap_or(Value::Null);
-        let moves = MONEY_ACTIONS.contains(&action.as_str()) && body["preview"] != json!(true);
+        let moves = (MONEY_ACTIONS.contains(&action.as_str()) || (action == "restore" && MONEY.contains(&r)))
+            && body["preview"] != json!(true);
         let probe = if action == "apply_credit" {
             if body.get("requestId").is_none() {
                 body["requestId"] = json!(format!("cli-{}", random_id()));
@@ -276,9 +343,32 @@ impl<'a> Names<'a> {
             path.push_str(&format!("{}{}={}", if i == 0 { '?' } else { '&' }, encode(k), encode(v)));
         }
         let low = e.path.to_lowercase();
-        let moves = ["refund", "charge", "/pay", "credit", "transfer", "checkout", "create-expense", "create-income", "bulk"]
-            .iter()
-            .any(|w| low.contains(w));
+        let moves = [
+            "refund",
+            "charge",
+            "/pay",
+            "credit",
+            "transfer",
+            "checkout",
+            "create-expense",
+            "create-income",
+            "bulk",
+            "/autopay",
+            "/tax-payments",
+            "/mark-bill-payment",
+            "/expenses/recurring",
+        ]
+        .iter()
+        .any(|w| low.contains(w))
+            || matches!(
+                e.name.as_str(),
+                "expenses.create"
+                    | "expenses.delete"
+                    | "expenses.drafts.save"
+                    | "expenses.mileage.create"
+                    | "expenses.mileage.update"
+                    | "expenses.mileage.delete"
+            );
         let amount = amount_in(&body);
         let probe = if e.takes_request_id() || e.method == "PUT" || e.name == "banking.transactions.unmatch" {
             Probe::Replay
@@ -1016,6 +1106,62 @@ mod tests {
         assert_eq!(amount_in(&json!({"payments": [{"amount": 5}, {"amount": "-7"}]})), Some(d("12")), "a list can't hide a large total");
         assert_eq!(amount_in(&json!({"lines": [{"name": "no price"}]})), None);
         assert_eq!(amount_in(&json!({"notes": "x"})), None);
+    }
+
+    #[test]
+    fn money_limits_cannot_be_bypassed() {
+        assert_eq!(amount_in(&json!({"amount": 1, "lines": [{"name": "x", "qty": 10, "unitCost": 500}]})), Some(d("5000")));
+        assert_eq!(amount_in(&json!({"amount": 1, "lines": [{"name": "no price"}]})), None);
+        assert_eq!(amount_in(&json!({"lines": [{"accountSourceId": "1", "debit": 5000}, {"accountSourceId": "2", "credit": 5000}]})), Some(d("5000")));
+        assert_eq!(amount_in(&json!({"lines": []})), None);
+        assert_eq!(amount_in(&json!({"lines": [{"qty": 2, "unitCost": {"amount": "500"}}]})), Some(d("1000")));
+        assert_eq!(amount_in(&json!({"totalDebit": 5000, "totalCredit": 5000})), Some(d("5000")));
+
+        let api = Api::new("http://127.0.0.1:1", None, None).unwrap();
+        let mut names = Names::new(&api);
+        let je = names
+            .update(
+                "manualJournalEntries",
+                "@je",
+                vec![("lines".into(), json!([{"accountSourceId": "1", "debit": 5000}, {"accountSourceId": "2", "credit": 5000}]))],
+            )
+            .unwrap();
+        assert!(je.money && je.amount == Some(d("5000")));
+        let unpriced = names.update("invoices", "@inv", vec![("lines".into(), json!([{"name": "x"}]))]).unwrap();
+        assert!(unpriced.money && unpriced.amount.is_none());
+        let note_only = names.update("invoices", "@inv", vec![("notes".into(), json!("Thanks"))]).unwrap();
+        assert!(!note_only.money);
+
+        assert!(names.action("restore", "invoices", "@inv", vec![]).unwrap().money);
+        assert!(!names.action("restore", "clients", "@c", vec![]).unwrap().money);
+
+        for (ep, args) in [
+            ("invoices.retryAutoPay", vec![("sourceId".into(), json!("1"))]),
+            ("expenses.delete", vec![("sourceId".into(), json!("1"))]),
+            (
+                "expenses.mileage.create",
+                vec![("date".into(), json!("2026-01-01")), ("distance".into(), json!(100)), ("rateId".into(), json!("irs"))],
+            ),
+            ("expenses.drafts.save", vec![("sourceId".into(), json!("1"))]),
+            (
+                "expenses.markAsBillPayment",
+                vec![("sourceIds".into(), json!(["1"])), ("billSourceId".into(), json!("2"))],
+            ),
+            ("taxPayments.delete", vec![("sourceId".into(), json!("1"))]),
+        ] {
+            let e = crate::catalog::endpoint(ep).unwrap();
+            assert!(names.call(e, args).unwrap().money, "{ep} must count as moving money");
+        }
+        let preview = crate::catalog::endpoint("expenses.mileage.preview").unwrap();
+        assert!(
+            !names
+                .call(
+                    preview,
+                    vec![("date".into(), json!("2026-01-01")), ("distance".into(), json!(100)), ("rateId".into(), json!("irs"))],
+                )
+                .unwrap()
+                .money
+        );
     }
 
     #[test]
