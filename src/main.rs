@@ -353,7 +353,7 @@ impl App {
         }
         let mut api = Api::new(&p.url, token, p.business)?;
         let env = std::env::var("BOSBOOKS_READ_ONLY").is_ok_and(|v| !v.is_empty() && v != "0");
-        api.read_only = self.cli.read_only || p.policy.read_only || env;
+        api.read_only = self.is_read_only(&p.policy, env);
         api.verbose = self.cli.verbose;
         api.pdf = match &self.cli.cmd {
             Cmd::Pdf { .. } => true,
@@ -361,6 +361,10 @@ impl App {
             _ => false,
         };
         Ok((api, p.policy))
+    }
+
+    fn is_read_only(&self, policy: &Policy, env_read_only: bool) -> bool {
+        self.cli.read_only || policy.read_only || env_read_only || (self.cli.preview && matches!(self.cli.cmd, Cmd::Dashboard))
     }
 
     fn online(&self, api: &Api, policy: &Policy) -> Res<()> {
@@ -974,4 +978,20 @@ fn fields(data: &Option<String>, values: &[String]) -> Res<Fields> {
         out.push((k, v));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_dashboard_is_read_only() {
+        for flag in ["--preview", "--dry-run"] {
+            let cli = Cli::parse_from(["bosbooks", flag, "dashboard"]);
+            let app = App { cli, out: Out { format: Format::Json, fields: vec![], full: false } };
+            assert!(app.is_read_only(&Policy::default(), false), "{flag} dashboard must not apply changes");
+        }
+        let plain = App { cli: Cli::parse_from(["bosbooks", "dashboard"]), out: Out { format: Format::Json, fields: vec![], full: false } };
+        assert!(!plain.is_read_only(&Policy::default(), false));
+    }
 }
