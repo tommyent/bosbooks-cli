@@ -406,6 +406,22 @@ fn lost_answer_on_update_with_lines_and_normalizations_recovers() {
 }
 
 #[test]
+fn a_tax_change_that_never_arrived_is_sent_again() {
+    let line = json!({"name": "Work", "description": null, "quantity": "1", "unitCostAmount": "100.00", "taxName1": "Sales Tax", "taxRate1": "5", "taxRate2": "0"});
+    for (n, sent) in
+        [r#"{"name":"Work","qty":1,"unitCost":100,"taxName1":"Sales Tax","taxPercent1":8}"#, r#"{"name":"Work","qty":1,"unitCost":100}"#]
+            .into_iter()
+            .enumerate()
+    {
+        let doc = json!({"id": 1, "sourceId": "1", "invoiceNumber": "0000001", "currencyCode": "USD", "version": 1, "lines": [line]});
+        let s = Server::start(&format!("tax-{n}"), Books { invoice_doc: Some(doc), drop: 1, ..Default::default() });
+        let (code, r) = s.run(&["update", "invoices", "id:1", &format!("lines:=[{sent}]")], "");
+        assert_eq!(code, 0, "{r}");
+        assert_eq!(s.books().writes.len(), 1, "the old tax isn't the new one: {sent}");
+    }
+}
+
+#[test]
 fn human_approval_keeps_saved_plan_and_does_not_link_missing_upload_plan() {
     let s = Server::start("human-approval", Books::default());
     std::fs::create_dir_all(&s.home).unwrap();

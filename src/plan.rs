@@ -702,7 +702,9 @@ impl Runner<'_> {
                 let (Value::Object(body), Value::Object(rec)) = (self.fill(&s.body, &d), raw) else { return Ok(None) };
                 let all = body.iter().filter(|(k, _)| *k != "expectedVersion").all(|(k, x)| {
                     if k == "lines" {
-                        x.as_array().zip(rec.get("lines").and_then(Value::as_array)).is_some_and(|(a, b)| lines_match(a, b))
+                        x.as_array()
+                            .zip(rec.get("lines").and_then(Value::as_array))
+                            .is_some_and(|(a, b)| lines_match(a, b) && nothing_else_differs(a, b))
                     } else {
                         field_matches(k, x, rec).unwrap_or(false)
                     }
@@ -935,6 +937,22 @@ fn lines_match(a: &[Value], b: &[Value]) -> bool {
                 _ => true,
             })
         })
+}
+
+/// Beside what `lines_match` compares: the taxes, and that every other value sent is there. In doubt
+/// it says no, and the change is sent again.
+fn nothing_else_differs(sent: &[Value], stored: &[Value]) -> bool {
+    const COMPARED: &[&str] = &["name", "description", "qty", "unitCost", "debit", "credit"];
+    const TAXES: &[(&str, &str)] =
+        &[("taxName1", "taxName1"), ("taxPercent1", "taxRate1"), ("taxName2", "taxName2"), ("taxPercent2", "taxRate2")];
+    let none = |v: &Value| blank(v) || decimal(v) == Some(Decimal::ZERO);
+    sent.iter().zip(stored).all(|(x, y)| {
+        TAXES.iter().all(|(k, at)| same(&x[*k], &y[*at]) || (none(&x[*k]) && none(&y[*at])))
+            && x.as_object()
+                .into_iter()
+                .flatten()
+                .all(|(k, v)| COMPARED.contains(&k.as_str()) || TAXES.iter().any(|(t, _)| t == k) || y.get(k).is_some_and(|w| same(v, w)))
+    })
 }
 
 /// The values that were sent and that the record holds differently. A name the record doesn't have
