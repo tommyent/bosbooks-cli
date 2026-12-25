@@ -418,6 +418,7 @@ impl Runner<'_> {
         let mut recovered = 0;
         let mut problems = vec![];
         let done: Done = Mutex::new(std::mem::take(&mut progress.done));
+        let raw: Mutex<BTreeMap<usize, Value>> = Mutex::new(BTreeMap::new());
         let mut unsure: HashSet<usize> = progress.sending;
         let mut tries: HashMap<usize, u8> = HashMap::new();
         let mut pending: Vec<usize> = (0..plan.steps.len()).filter(|i| !done.lock().unwrap().contains_key(i)).collect();
@@ -428,10 +429,11 @@ impl Runner<'_> {
             doubtful.sort_unstable();
             for i in doubtful {
                 match self.probe(i, since, &done)? {
-                    Some((id, data)) => {
+                    Some((id, data, full)) => {
                         write(&Entry::Done { step: i, id: id.clone(), data: data.clone(), how: "found in the books".into() })?;
                         (self.say)(&format!("✓ {} (it had arrived; not sent again)", plan.steps[i].title));
                         done.lock().unwrap().insert(i, (id, data));
+                        raw.lock().unwrap().insert(i, full);
                         pending.retain(|x| *x != i);
                         recovered += 1;
                     }
@@ -456,9 +458,10 @@ impl Runner<'_> {
                             }
                             let Some(i) = queue.lock().unwrap().next() else { return };
                             match self.run(i, &done, &write) {
-                                Ok(r) => {
+                                Ok((id, data, full)) => {
                                     (self.say)(&format!("✓ {}", plan.steps[i].title));
-                                    done.lock().unwrap().insert(i, r);
+                                    done.lock().unwrap().insert(i, (id, data));
+                                    raw.lock().unwrap().insert(i, full);
                                 }
                                 Err(f) if f.maybe_applied => {
                                     lost.lock().unwrap().insert(i);
@@ -537,7 +540,8 @@ impl Runner<'_> {
         write(&Entry::Verified { ok: problems.is_empty() })?;
         self.put_away()?;
         let ids = plan.steps.iter().enumerate().map(|(i, s)| (s.title.clone(), done.get(&i).and_then(|d| d.0.clone()))).collect();
-        let data = done.get(&(plan.steps.len() - 1)).map(|d| d.1.clone()).unwrap_or(Value::Null);
+        let last = plan.steps.len() - 1;
+        let data = raw.into_inner().unwrap().remove(&last).or_else(|| done.get(&last).map(|d| d.1.clone())).unwrap_or(Value::Null);
         Ok(Outcome { done: done.len() - skipped, recovered, skipped, problems, ids, totals: moved, data })
     }
 
@@ -629,7 +633,7 @@ impl Runner<'_> {
         Ok(out.join("/"))
     }
 
-    fn run(&self, i: usize, done: &Done, write: &(dyn Fn(&Entry) -> Res<()> + Sync)) -> Res<(Option<String>, Value)> {
+    fn run(&self, i: usize, done: &Done, write: &(dyn Fn(&Entry) -> Res<()> + Sync)) -> Res<(Option<String>, Value, Value)> {
         let s = &self.plan.steps[i];
         let (path, body) = {
             let d = done.lock().unwrap();
@@ -658,7 +662,7 @@ impl Runner<'_> {
                 let id = made(&v);
                 let data = keep(&v);
                 write(&Entry::Done { step: i, id: id.clone(), data: data.clone(), how: "sent".into() })?;
-                Ok((id, data))
+                Ok((id, data, v))
             }
             Err(f) if f.maybe_applied => Err(f),
             Err(f) => {
@@ -669,7 +673,7 @@ impl Runner<'_> {
     }
 
     /// Whether a step whose answer was lost was carried out. `None`: it wasn't, send it.
-    fn probe(&self, i: usize, since: i64, done: &Done) -> Res<Option<(Option<String>, Value)>> {
+    fn probe(&self, i: usize, since: i64, done: &Done) -> Res<Option<(Option<String>, Value, Value)>> {
         let s = &self.plan.steps[i];
         let d = done.lock().unwrap().clone();
         let cant = |mut f: Fail| {
@@ -683,14 +687,14 @@ impl Runner<'_> {
             Probe::Replay => Ok(None),
             Probe::Linked { path, at } => {
                 let v = self.api.get(&self.fill_path(path, &d)?).map_err(cant)?;
-                Ok(v.pointer(at).and_then(id_text).map(|id| (Some(id), Value::Null)))
+                Ok(v.pointer(at).and_then(id_text).map(|id| (Some(id), Value::Null, Value::Null)))
             }
             Probe::Shows { check } => {
                 let v = self.api.get(&self.fill_path(&check.path, &d)?).map_err(cant)?;
                 if !same(v.pointer(&check.at).unwrap_or(&Value::Null), &self.fill(&check.is, &d)) {
                     return Ok(None);
                 }
-                Ok(Some((None, keep(&v))))
+                Ok(Some((None, keep(&v), v)))
             }
             Probe::Reflects { path } => {
                 let v = self.api.get(&self.fill_path(path, &d)?).map_err(cant)?;
@@ -704,12 +708,12 @@ impl Runner<'_> {
                     }
                 });
                 // Not (all) there: setting them now is safe, whichever happened.
-                Ok(all.then(|| (made(&v), keep(&v))))
+                Ok(all.then(|| (made(&v), keep(&v), v)))
             }
             Probe::Gone { path } => match self.api.get(&self.fill_path(path, &d)?) {
-                Err(f) if f.status == Some(404) => Ok(Some((None, Value::Null))),
+                Err(f) if f.status == Some(404) => Ok(Some((None, Value::Null, Value::Null))),
                 Err(f) => Err(cant(f)),
-                Ok(v) => Ok((v.pointer("/data/visibilityState") == Some(&json!(1))).then(|| (made(&v), keep(&v)))),
+                Ok(v) => Ok((v.pointer("/data/visibilityState") == Some(&json!(1))).then(|| (made(&v), keep(&v), v))),
             },
             Probe::Created { resource } => {
                 // Records this computer's plans are known to have made are not this step's.
@@ -730,7 +734,7 @@ impl Runner<'_> {
                         }
                         match self.made_at(resource, &id, r).map_err(cant)? {
                             // The clocks' seconds are cut off, and two of its machines may differ a little.
-                            Some(at) if at + 2 >= since => return Ok(Some((Some(id), scalars(r)))),
+                            Some(at) if at + 2 >= since => return Ok(Some((Some(id), scalars(r), r.clone()))),
                             Some(_) => {}
                             None => {
                                 return Err(cant(Fail::new(

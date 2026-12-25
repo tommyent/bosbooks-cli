@@ -131,6 +131,14 @@ fn answer(b: &mut Books, method: &str, path: &str, body: &Value) -> (u16, Value)
             });
             (200, json!({"ok": true, "transaction": {"sourceId": "tx1", "match": b.bank_match}}))
         }
+        ("POST", "/api/resources/timeEntries/all/actions/generate_invoice") => (
+            200,
+            json!({"ok": true, "preview": {"total": "150.00", "currencyCode": "USD", "lines": [{"name": "Dev", "qty": 3, "unitCost": 50}]}}),
+        ),
+        ("POST", "/api/expenses/duplicates/check") => (
+            200,
+            json!({"ok": true, "data": [{"sourceId": "9", "vendor": "Acme", "amount": "42.00"}]}),
+        ),
         _ => (404, json!({"ok": false, "error": "Not found"})),
     }
 }
@@ -421,4 +429,26 @@ fn human_approval_keeps_saved_plan_and_does_not_link_missing_upload_plan() {
     assert_eq!((up_code, &up_r["error"]["code"]), (5, &json!("needs_person")), "{up_r}");
     let up_hint = up_r["error"]["hint"].as_str().unwrap_or("");
     assert!(!up_hint.contains("plan apply"), "upload hint must not point to an unsaved plan: {up_r}");
+}
+
+#[test]
+fn non_get_commands_keep_nested_objects_and_arrays_in_output() {
+    let s = Server::start("nested-out", Books::default());
+    let (code, r) = s.run(&["call", "banking.transactions.match", "transactionId=tx1", "type=owner_equity"], "");
+    assert_eq!((code, &r["transaction"]["match"]["type"]), (0, &json!("owner_equity")), "{r}");
+
+    let (code, r) = s.run(
+        &["do", "generate_invoice", "timeEntries", "all", "clientSourceId=1", "preview:=true"],
+        "",
+    );
+    assert_eq!((code, &r["preview"]["total"], &r["preview"]["lines"][0]["name"]), (0, &json!("150.00"), &json!("Dev")), "{r}");
+
+    let (code, r) = s.run(&["call", "expenses.duplicateCheck", "vendor=Acme", "amount=42", "date=2026-01-01"], "");
+    assert_eq!((code, &r[0]["sourceId"]), (0, &json!("9")), "{r}");
+
+    let (code, r) = s.run(
+        &["update", "invoices", "id:1", r#"lines:=[{"name":"Design","description":"","qty":2,"unitCost":50}]"#],
+        "",
+    );
+    assert_eq!((code, &r["lines"][0]["name"]), (0, &json!("Design")), "{r}");
 }

@@ -499,7 +499,7 @@ impl App {
             eprintln!("! {w}");
         }
         let mut data = o.data;
-        if data.as_object().is_none_or(Map::is_empty) {
+        if data.is_null() || data.as_object().is_some_and(Map::is_empty) {
             data = json!({ "ok": true, "sourceId": o.ids[0].1 });
         }
         self.out.show(&data, kind)
