@@ -15,6 +15,8 @@ struct Books {
     owed_invoices: Vec<Value>,
     /// How many unpaid invoices it says there are, when that isn't how many it hands out.
     owed_total: Option<usize>,
+    /// Remove row 0 from `owed_invoices` after serving page 1 (simulates a concurrent payment).
+    owed_shrink_after_first: bool,
     credits_applied: Vec<Value>,
     bank_match: Value,
     invoice_doc: Option<Value>,
@@ -74,6 +76,10 @@ fn answer(b: &mut Books, method: &str, path: &str, body: &Value) -> (u16, Value)
                 let n = rows.len();
                 // With `owed` alone BosBooks says how many are on the page, else how many there are.
                 let total = if query.contains("to=") { b.owed_total.unwrap_or(b.owed_invoices.len()) } else { n };
+                if offset == 0 && b.owed_shrink_after_first && !b.owed_invoices.is_empty() {
+                    b.owed_invoices.remove(0);
+                    b.owed_shrink_after_first = false;
+                }
                 (200, json!({"data": {"rows": rows, "total": total}}))
             }
         }
@@ -377,6 +383,32 @@ fn a_list_that_is_short_or_repeats_makes_no_plan() {
     let row = |id: &str| json!({"id": 1, "sourceId": id, "invoiceNumber": id, "clientSourceId": "1", "clientName": "Acme Inc.", "currencyCode": "USD", "createDate": "2026-01-01", "outstanding": "100.00"});
     for (name, rows, total) in [("short", vec![row("1"), row("2")], 3), ("twice", vec![row("1"), row("1")], 2)] {
         let s = Server::start(name, Books { owed_invoices: rows, owed_total: Some(total), credit: 25.0, ..Default::default() });
+        let (code, p) = s.run(&["credits", "apply", "--all"], "");
+        assert_eq!((code, &p["error"]["code"]), (6, &json!("list_changed")), "{name}: {p}");
+    }
+}
+
+#[test]
+fn a_list_that_shrinks_between_pages_makes_no_plan() {
+    let make = |n: usize| {
+        (0..n)
+            .map(|i| {
+                json!({
+                    "id": 1000 - i,
+                    "sourceId": (1000 - i).to_string(),
+                    "invoiceNumber": format!("{:07}", 1000 - i),
+                    "clientSourceId": "1",
+                    "clientName": "Acme Inc.",
+                    "currencyCode": "USD",
+                    "createDate": "2026-01-01",
+                    "outstanding": "100.00",
+                })
+            })
+            .collect()
+    };
+    for (name, count) in [("shrink-skip", 205), ("shrink-exact-page", 200)] {
+        let s =
+            Server::start(name, Books { owed_invoices: make(count), owed_shrink_after_first: true, credit: 25.0, ..Default::default() });
         let (code, p) = s.run(&["credits", "apply", "--all"], "");
         assert_eq!((code, &p["error"]["code"]), (6, &json!("list_changed")), "{name}: {p}");
     }

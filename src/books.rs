@@ -13,7 +13,12 @@ use std::collections::HashSet;
 /// changed between two pages is refused: a row missing or twice would make a wrong plan.
 pub fn all_rows(api: &Api, path: &str, query: &[(&str, &str)]) -> Res<Vec<Value>> {
     const PAGE: usize = 200;
+    let changed = || {
+        Fail::new(Exit::Conflict, "list_changed", format!("{path} changed while it was read; nothing was sent"))
+            .hint("Run the command again.")
+    };
     let mut out: Vec<Value> = vec![];
+    let mut total: Option<u64> = None;
     loop {
         let (limit, offset) = (PAGE.to_string(), out.len().to_string());
         let mut q = query.to_vec();
@@ -23,15 +28,19 @@ pub fn all_rows(api: &Api, path: &str, query: &[(&str, &str)]) -> Res<Vec<Value>
         let Some(Value::Array(rows)) = v.pointer_mut(slot).map(Value::take) else {
             return Err(Fail::new(Exit::Server, "shape", format!("{path} didn't answer with a list")));
         };
+        if let Some(t) = v["data"]["total"].as_u64() {
+            if total.is_some_and(|prev| prev != t) {
+                return Err(changed());
+            }
+            total = Some(t);
+        }
         let n = rows.len();
         out.extend(rows);
         if n < PAGE {
             let mut seen = HashSet::new();
             let twice = out.iter().filter_map(|r| r["sourceId"].as_str()).any(|id| !seen.insert(id));
-            let short = v["data"]["total"].as_u64().is_some_and(|t| t > out.len() as u64);
-            if twice || short {
-                return Err(Fail::new(Exit::Conflict, "list_changed", format!("{path} changed while it was read; nothing was sent"))
-                    .hint("Run the command again."));
+            if twice || total.is_some_and(|t| t != out.len() as u64) {
+                return Err(changed());
             }
             return Ok(out);
         }
