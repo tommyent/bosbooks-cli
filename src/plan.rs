@@ -502,12 +502,19 @@ impl Runner<'_> {
 
         // Verify: every record as planned, then the business's totals.
         let done = done.into_inner().unwrap();
+        let place = |c: &Check, id: &Option<String>| c.path.replace("{id}", &encode(id.as_deref().unwrap_or("")));
+        let paths: HashSet<String> = plan
+            .steps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| Some((s, &done.get(&i)?.0)))
+            .flat_map(|(s, id)| s.expect.iter().map(move |c| place(c, id)))
+            .collect();
+        let books = self.api.get_many(&paths.iter().map(String::as_str).collect::<Vec<_>>())?;
         for (i, s) in plan.steps.iter().enumerate() {
             let Some((id, data)) = done.get(&i) else { continue };
             for c in &s.expect {
-                let path = c.path.replace("{id}", &encode(id.as_deref().unwrap_or("")));
-                let now = self.api.get(&path)?;
-                let found = now.pointer(&c.at).unwrap_or(&Value::Null);
+                let found = books[place(c, id).as_str()].pointer(&c.at).unwrap_or(&Value::Null);
                 if !same(found, &c.is) {
                     problems.push(format!("{}: {} is {}, expected {}", s.title, c.what, text(found), text(&c.is)));
                 }

@@ -7,8 +7,10 @@ use crate::plan::text;
 use jiff::ToSpan;
 use jiff::civil::Date;
 use serde_json::Value;
+use std::collections::HashSet;
 
-/// Every row of a list that comes in pages, whichever of the API's two shapes it has.
+/// Every row of a list that comes in pages, whichever of the API's two shapes it has. A list that
+/// changed between two pages is refused: a row missing or twice would make a wrong plan.
 pub fn all_rows(api: &Api, path: &str, query: &[(&str, &str)]) -> Res<Vec<Value>> {
     const PAGE: usize = 200;
     let mut out: Vec<Value> = vec![];
@@ -24,6 +26,13 @@ pub fn all_rows(api: &Api, path: &str, query: &[(&str, &str)]) -> Res<Vec<Value>
         let n = rows.len();
         out.extend(rows);
         if n < PAGE {
+            let mut seen = HashSet::new();
+            let twice = out.iter().filter_map(|r| r["sourceId"].as_str()).any(|id| !seen.insert(id));
+            let short = v["data"]["total"].as_u64().is_some_and(|t| t > out.len() as u64);
+            if twice || short {
+                return Err(Fail::new(Exit::Conflict, "list_changed", format!("{path} changed while it was read; nothing was sent"))
+                    .hint("Run the command again."));
+            }
             return Ok(out);
         }
     }

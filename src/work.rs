@@ -660,6 +660,9 @@ pub fn invoices(api: &Api, client: Option<&str>, p: Period, format: &str, expens
     Ok((steps, left))
 }
 
+/// Every unpaid invoice. With `owed` alone BosBooks doesn't say how many there are.
+const OWED: &[(&str, &str)] = &[("owed", "1"), ("to", "9999-12-31")];
+
 /// Unused credit against what the same client owes, oldest first on both sides.
 pub fn credits(api: &Api, client: Option<&str>) -> Res<Planned> {
     let only = client.map(|c| resolve(api, "clients", c)).transpose()?.map(|c| id_of(&c));
@@ -670,7 +673,7 @@ pub fn credits(api: &Api, client: Option<&str>) -> Res<Planned> {
     let mut notes: Vec<Value> = all_rows(api, "/api/resources/creditNotes", &q)?;
     notes.retain(|c| decimal(&c["remainingAmount"]).is_some_and(|d| d > Decimal::ZERO) && c["visibilityState"] != json!(1));
     notes.sort_by_key(|c| (text(&c["date"]), c["id"].as_i64()));
-    let mut q = vec![("owed", "1")];
+    let mut q = OWED.to_vec();
     if let Some(id) = &only {
         q.push(("client", id.as_str()));
     }
@@ -971,7 +974,7 @@ pub fn audit(api: &Api, today: Date) -> Res<Vec<Value>> {
     let unbilled = format!("/api/dashboard/unbilled-time?year={year}");
     let single = api.get_many(&["/api/expenses/duplicates", "/api/reports/trial-balance", &unbilled])?;
     let lists = std::thread::scope(|s| {
-        let a = s.spawn(|| all_rows(api, "/api/invoices/list", &[("owed", "1")]));
+        let a = s.spawn(|| all_rows(api, "/api/invoices/list", OWED));
         let b = s.spawn(|| all_rows(api, "/api/resources/creditNotes", &[]));
         let c = s.spawn(|| -> Res<Vec<Value>> {
             let mut out = vec![];

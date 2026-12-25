@@ -13,6 +13,8 @@ struct Books {
     clients: Vec<Value>,
     payments: Vec<Value>,
     owed_invoices: Vec<Value>,
+    /// How many unpaid invoices it says there are, when that isn't how many it hands out.
+    owed_total: Option<usize>,
     credits_applied: Vec<Value>,
     bank_match: Value,
     invoice_doc: Option<Value>,
@@ -70,8 +72,9 @@ fn answer(b: &mut Books, method: &str, path: &str, body: &Value) -> (u16, Value)
                 let limit = param("limit").unwrap_or(30);
                 let rows: Vec<Value> = b.owed_invoices.iter().skip(offset).take(limit).cloned().collect();
                 let n = rows.len();
-                // BosBooks's owed picker returns the page size in `total`, not the full match count.
-                (200, json!({"data": {"rows": rows, "total": n}}))
+                // With `owed` alone BosBooks says how many are on the page, else how many there are.
+                let total = if query.contains("to=") { b.owed_total.unwrap_or(b.owed_invoices.len()) } else { n };
+                (200, json!({"data": {"rows": rows, "total": total}}))
             }
         }
         ("GET", "/api/resources/creditNotes") => (200, json!({"data": [note(b)]})),
@@ -367,6 +370,16 @@ fn credits_read_past_200_owed_invoices() {
     let (code, p) = s.run(&["credits", "apply", "--all"], "");
     assert_eq!(code, 0, "{p}");
     assert!(p["steps"][0]["title"].as_str().unwrap_or("").contains("OLDEST"), "missed page 2: {p}");
+}
+
+#[test]
+fn a_list_that_is_short_or_repeats_makes_no_plan() {
+    let row = |id: &str| json!({"id": 1, "sourceId": id, "invoiceNumber": id, "clientSourceId": "1", "clientName": "Acme Inc.", "currencyCode": "USD", "createDate": "2026-01-01", "outstanding": "100.00"});
+    for (name, rows, total) in [("short", vec![row("1"), row("2")], 3), ("twice", vec![row("1"), row("1")], 2)] {
+        let s = Server::start(name, Books { owed_invoices: rows, owed_total: Some(total), credit: 25.0, ..Default::default() });
+        let (code, p) = s.run(&["credits", "apply", "--all"], "");
+        assert_eq!((code, &p["error"]["code"]), (6, &json!("list_changed")), "{name}: {p}");
+    }
 }
 
 #[test]
