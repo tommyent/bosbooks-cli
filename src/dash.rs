@@ -312,7 +312,7 @@ impl Dash {
         let show = |v: &Value| !v.is_array() && !v.is_object();
         let names: Vec<&String> =
             items.first().and_then(Value::as_object).into_iter().flatten().filter(|(_, v)| show(v)).map(|(k, _)| k).collect();
-        let cell = |r: &Value, k: &str| out::clean(&text(&r[k]));
+        let cell = |r: &Value, k: &str| if r[k].is_null() { String::new() } else { out::clean(&text(&r[k])) };
         let widths: Vec<Constraint> = names
             .iter()
             .map(|k| Constraint::Max(items.iter().map(|r| cell(r, k).chars().count()).max().unwrap_or(0).max(k.len() + 2).min(34) as u16))
@@ -571,5 +571,22 @@ mod tests {
         assert!(!d.hear(Msg::Applied(Err(refused), false)), "refused before start needs no refresh");
         let net = Fail::new(Exit::Network, "unknown_outcome", "sent 3 times without an answer");
         assert!(!d.hear(Msg::Applied(Err(net), true)), "network failure doesn't immediately reload");
+    }
+
+    #[test]
+    fn null_detail_cells_render_blank_not_nothing() {
+        let mut d = Dash::new("BosBooks".into(), false, "2026-12-25".parse().unwrap());
+        d.hear(Msg::Loaded(Ok((
+            vec![json!({"currency": "USD", "outstanding": 0, "overdue": 0, "draft": 0, "unbilledTime": 0})],
+            vec![json!({
+                "check": "bank lines without a record",
+                "count": 1,
+                "totals": {"USD": "50"},
+                "items": [{"date": "2026-11-05", "what": null, "amount": "-50.00", "currency": "USD"}],
+                "next": "bosbooks reconcile --month <period>",
+            })],
+        ))));
+        let s = screen(&mut d, 80, 24);
+        assert!(!s.contains("nothing"), "null detail cell must render blank:\n{s}");
     }
 }
