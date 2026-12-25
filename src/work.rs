@@ -693,7 +693,11 @@ fn pair(offers: &[(String, Value)], confidence: u32) -> Planned {
         );
     }
     let key = |c: &Value| (text(&c["type"]), text(&c["sourceId"]));
+    let by_id: HashMap<String, usize> =
+        offers.iter().enumerate().map(|(i, (_, v))| (text(&v["transaction"]["sourceId"]), i)).collect();
     let mut picks: BTreeMap<usize, (u32, &Value)> = BTreeMap::new();
+    let mut top: HashMap<usize, &Value> = HashMap::new();
+    let mut contested: HashSet<usize> = HashSet::new();
     let mut why: HashMap<usize, String> = HashMap::new();
     for (i, (_, v)) in offers.iter().enumerate() {
         let mut mine: Vec<&(u32, usize, &Value)> = all.iter().filter(|(_, l, _)| *l == i).collect();
@@ -702,10 +706,12 @@ fn pair(offers: &[(String, Value)], confidence: u32) -> Planned {
             why.insert(i, "no record fits".into());
             continue;
         };
+        top.insert(i, c);
         // Another record that fits this line, or another line that fits this record, as well.
         let rival = mine.get(1).is_some_and(|(s, _, _)| s + 10 > *best)
             || all.iter().any(|(s, l, o)| *l != i && key(o) == key(c) && s + 10 > *best);
         if rival {
+            contested.insert(i);
             why.insert(i, format!("{} records or lines fit equally well", mine.len().max(2)));
         } else if *best < confidence {
             why.insert(i, format!("best guess is {} ({}), {best} of 100", text(&c["label"]), text(&c["date"])));
@@ -713,8 +719,39 @@ fn pair(offers: &[(String, Value)], confidence: u32) -> Planned {
             picks.insert(i, (*best, c));
         }
     }
+    // One transfer request marks both accounts; drop the second side, and don't override a contested one.
+    let mut covered: HashSet<usize> = HashSet::new();
+    let mut dropped: Vec<(usize, String)> = vec![];
+    for (&i, &(_, c)) in &picks {
+        if c["type"] != "transfer" {
+            continue;
+        }
+        let Some(&j) = by_id.get(&text(&c["sourceId"])).filter(|&&j| j != i) else { continue };
+        let me = text(&offers[i].1["transaction"]["sourceId"]);
+        let back = |x: &Value| x["type"] == "transfer" && text(&x["sourceId"]) == me;
+        if picks.get(&j).is_some_and(|(_, cj)| back(cj)) {
+            if i < j {
+                covered.insert(j);
+            }
+        } else if !picks.contains_key(&j)
+            && !contested.contains(&j)
+            && offers[j].1["transaction"]["match"].is_null()
+            && top.get(&j).is_some_and(|cj| back(cj))
+        {
+            covered.insert(j);
+        } else {
+            dropped.push((i, "the other side of this transfer isn't a clear match".into()));
+        }
+    }
+    for (i, reason) in dropped {
+        picks.remove(&i);
+        why.insert(i, reason);
+    }
     let mut steps = vec![];
     for (i, (path, v)) in offers.iter().enumerate() {
+        if covered.contains(&i) {
+            continue;
+        }
         let t = &v["transaction"];
         let (amount, cur) = (decimal(&t["amount"]).unwrap_or_default(), text(&t["currencyCode"]));
         // The bank's sign: money leaving is positive there.
@@ -725,7 +762,23 @@ fn pair(offers: &[(String, Value)], confidence: u32) -> Planned {
         };
         let id = c["sourceId"].clone();
         let transfer = c["type"] == "transfer";
-        let shown = check(path.clone(), "/transaction/match/sourceId", id.clone(), format!("the match of {}", text(&t["merchant"])));
+        let shown = if transfer {
+            check(path.clone(), "/transaction/match/type", json!("transfer"), format!("the match of {}", text(&t["merchant"])))
+        } else {
+            check(path.clone(), "/transaction/match/sourceId", id.clone(), format!("the match of {}", text(&t["merchant"])))
+        };
+        let mut guards = vec![
+            check(path.clone(), "/transaction/match", Value::Null, format!("the match of {}", text(&t["merchant"]))),
+            check(path.clone(), "/transaction/amount", t["amount"].clone(), format!("the amount of {}", text(&t["merchant"]))),
+        ];
+        if transfer && let Some(&j) = by_id.get(&text(&id)) {
+            guards.push(check(
+                offers[j].0.clone(),
+                "/transaction/match",
+                Value::Null,
+                format!("the match of {}", text(&offers[j].1["transaction"]["merchant"])),
+            ));
+        }
         steps.push(Step {
             title: format!(
                 "Match {} {} to {} ({}), {s} of 100",
@@ -739,10 +792,7 @@ fn pair(offers: &[(String, Value)], confidence: u32) -> Planned {
             method: "POST".into(),
             path: if transfer { format!("{}/transfer", path.trim_end_matches("/match")) } else { path.clone() },
             body: if transfer { json!({ "counterpartSourceId": id }) } else { json!({ "type": c["type"], "sourceId": id }) },
-            guards: vec![
-                check(path.clone(), "/transaction/match", Value::Null, format!("the match of {}", text(&t["merchant"]))),
-                check(path.clone(), "/transaction/amount", t["amount"].clone(), format!("the amount of {}", text(&t["merchant"]))),
-            ],
+            guards,
             expect: vec![shown.clone()],
             probe: Probe::Shows { check: shown },
             after: Some(vec![]),
@@ -906,6 +956,42 @@ mod tests {
         assert_eq!(pair(&[unnamed], 80).0.len(), 1);
         let old = line("e", "2026-09-17", "CRUMB", &[("8", "2026-07-17", "Payment — Crumb")]);
         assert_eq!(pair(&[old], 80).0.len(), 0);
+    }
+
+    #[test]
+    fn transfers_match_once_and_check_type() {
+        let tx = |id: &str, said: &str, amount: &str, cands: Vec<Value>| {
+            (
+                format!("/t/{id}/match"),
+                json!({"transaction": {"sourceId": id, "date": "2026-09-17", "merchant": said, "description": said, "amount": amount, "currencyCode": "USD", "match": null}, "candidates": cands}),
+            )
+        };
+        let t1 = tx("t1", "SAVINGS", "500.00", vec![json!({"type": "transfer", "sourceId": "t2", "date": "2026-09-17", "label": "Transfer to Savings"})]);
+        let t2 = tx("t2", "CHECKING", "-500.00", vec![json!({"type": "transfer", "sourceId": "t1", "date": "2026-09-17", "label": "Transfer from Checking"})]);
+        let (steps, left) = pair(&[t1.clone(), t2], 90);
+        assert_eq!((steps.len(), left.len()), (1, 0), "both sides are matched by one request");
+        assert_eq!(steps[0].path, "/t/t1/transfer");
+        assert_eq!(steps[0].body, json!({"counterpartSourceId": "t2"}));
+        assert_eq!((steps[0].expect[0].at.as_str(), &steps[0].expect[0].is), ("/transaction/match/type", &json!("transfer")));
+        assert!(matches!(&steps[0].probe, Probe::Shows { check } if check.at == "/transaction/match/type" && check.is == json!("transfer")));
+
+        // If the other side has a rival match, don't silently mark it via this side.
+        let t4_contested = tx(
+            "t2",
+            "CHECKING",
+            "-500.00",
+            vec![
+                json!({"type": "transfer", "sourceId": "t1", "date": "2026-09-17", "label": "Transfer from Checking"}),
+                json!({"type": "payment", "sourceId": "p9", "date": "2026-09-17", "label": "Payment — Checking"}),
+            ],
+        );
+        let (steps, left) = pair(&[t1.clone(), t4_contested], 90);
+        assert_eq!((steps.len(), left.len()), (0, 2));
+
+        // If the counterpart is outside the period, one side still plans and checks type.
+        let (steps, left) = pair(&[t1], 90);
+        assert_eq!((steps.len(), left.len()), (1, 0));
+        assert_eq!((steps[0].expect[0].at.as_str(), &steps[0].expect[0].is), ("/transaction/match/type", &json!("transfer")));
     }
 
     #[test]
