@@ -283,13 +283,28 @@ impl<'a> Names<'a> {
         let probe = if e.takes_request_id() || e.method == "PUT" || e.name == "banking.transactions.unmatch" {
             Probe::Replay
         } else if e.name == "banking.transactions.match" {
-            Probe::Shows {
-                check: Check {
-                    path: path.clone(),
-                    at: "/transaction/match/sourceId".into(),
-                    is: body["sourceId"].clone(),
-                    what: "the match".into(),
-                },
+            let has_id = !body["sourceId"].is_null() && body["sourceId"] != "";
+            let has_type = !body["type"].is_null() && body["type"] != "";
+            if body["type"] != "transfer" && has_id {
+                Probe::Shows {
+                    check: Check {
+                        path: path.clone(),
+                        at: "/transaction/match/sourceId".into(),
+                        is: body["sourceId"].clone(),
+                        what: "the match".into(),
+                    },
+                }
+            } else if has_type {
+                Probe::Shows {
+                    check: Check {
+                        path: path.clone(),
+                        at: "/transaction/match/type".into(),
+                        is: body["type"].clone(),
+                        what: "the match".into(),
+                    },
+                }
+            } else {
+                Probe::Nothing
             }
         } else {
             Probe::Nothing

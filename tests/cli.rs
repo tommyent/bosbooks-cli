@@ -14,6 +14,7 @@ struct Books {
     payments: Vec<Value>,
     owed_invoices: Vec<Value>,
     credits_applied: Vec<Value>,
+    bank_match: Value,
     outstanding: f64,
     credit: f64,
     /// Every write that arrived.
@@ -86,6 +87,15 @@ fn answer(b: &mut Books, method: &str, path: &str, body: &Value) -> (u16, Value)
             (200, json!({"ok": true, "data": invoice(b)}))
         }
         ("POST", p) if p.ends_with("/send_by_email") => (200, json!({"ok": true})),
+        ("GET", "/api/banking/transactions/tx1/match") => (200, json!({"transaction": {"sourceId": "tx1", "match": b.bank_match}})),
+        ("POST", "/api/banking/transactions/tx1/match") => {
+            b.bank_match = json!({
+                "type": body["type"],
+                "sourceId": body.get("sourceId").cloned().unwrap_or(Value::Null),
+                "label": body["type"],
+            });
+            (200, json!({"ok": true, "transaction": {"sourceId": "tx1", "match": b.bank_match}}))
+        }
         _ => (404, json!({"ok": false, "error": "Not found"})),
     }
 }
@@ -311,4 +321,13 @@ fn credits_read_past_200_owed_invoices() {
     let (code, p) = s.run(&["credits", "apply", "--all"], "");
     assert_eq!(code, 0, "{p}");
     assert!(p["steps"][0]["title"].as_str().unwrap_or("").contains("OLDEST"), "missed page 2: {p}");
+}
+
+#[test]
+fn dropped_bank_mark_without_source_id_is_retried() {
+    let s = Server::start("drop-mark", Books { drop: 1, ..Default::default() });
+    let (code, r) = s.run(&["call", "banking.transactions.match", "transactionId=tx1", "type=owner_equity"], "");
+    assert_eq!(code, 0, "{r}");
+    assert_eq!(s.books().writes.len(), 1, "dropped mark must be retried, not reported done");
+    assert_eq!(s.books().bank_match["type"], "owner_equity");
 }
