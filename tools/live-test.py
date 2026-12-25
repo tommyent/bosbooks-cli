@@ -26,7 +26,7 @@ fails = []
 
 def api(method, path, body=None):
     r = urllib.request.Request(URL + path, method=method, data=None if body is None else json.dumps(body).encode(),
-                               headers={"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json"})
+                               headers={"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json", "User-Agent": "bosbooks-live-test"})
     try:
         with urllib.request.urlopen(r, timeout=60) as x:
             return json.loads(x.read() or b"null")
@@ -64,7 +64,7 @@ class Lossy(BaseHTTPRequestHandler):
                 self.seen.add((self.command, self.path, body))
             time.sleep(Lossy.slow)
         up = CONNECT(HOST.hostname, HOST.port, timeout=60)
-        up.request(self.command, self.path, body or None, {k: v for k, v in self.headers.items() if k.lower() in ("accept", "authorization", "content-type", "x-bosbooks-business")})
+        up.request(self.command, self.path, body or None, {k: v for k, v in self.headers.items() if k.lower() in ("accept", "authorization", "content-type", "user-agent", "x-bosbooks-business")})
         r = up.getresponse()
         data = r.read()
         self.close_connection = True
